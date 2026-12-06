@@ -1,15 +1,19 @@
 package lightrag.api.routers
 
 import io.github.oshai.kotlinlogging.KotlinLogging
+import io.ktor.http.HttpMethod
 import io.ktor.http.HttpStatusCode
 import io.ktor.server.application.Application
+import io.ktor.server.application.ApplicationCallPipeline
 import io.ktor.server.application.call
+import io.ktor.server.request.httpMethod
 import io.ktor.server.request.receive
 import io.ktor.server.response.respond
 import io.ktor.server.routing.get
 import io.ktor.server.routing.post
 import io.ktor.server.routing.route
 import io.ktor.server.routing.routing
+import kotlinx.coroutines.sync.withLock
 import kotlinx.serialization.SerialName
 import kotlinx.serialization.Serializable
 import lightrag.core.LightRAG
@@ -177,6 +181,14 @@ fun Application.configureGraphRoutes(rag: LightRAG) {
         }
 
         route("/graph") {
+            intercept(ApplicationCallPipeline.Call) {
+                if (call.request.httpMethod == HttpMethod.Post) {
+                    rag.storageManager.documentWriteLock.withLock { proceed() }
+                } else {
+                    proceed()
+                }
+            }
+
             post("/entity/edit") {
                 val request = call.receive<EntityUpdateRequest>()
                 val graph = rag.storageManager.chunkEntityRelationGraph

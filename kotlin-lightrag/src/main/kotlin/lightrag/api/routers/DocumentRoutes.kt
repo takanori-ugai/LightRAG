@@ -1,18 +1,24 @@
 package lightrag.api.routers
 
 import io.ktor.http.HttpStatusCode
+import io.ktor.http.content.PartData
+import io.ktor.http.content.forEachPart
 import io.ktor.server.application.Application
 import io.ktor.server.application.call
 import io.ktor.server.request.receive
+import io.ktor.server.request.receiveMultipart
 import io.ktor.server.response.respond
 import io.ktor.server.routing.delete
 import io.ktor.server.routing.get
 import io.ktor.server.routing.post
 import io.ktor.server.routing.route
 import io.ktor.server.routing.routing
+import io.ktor.utils.io.readBuffer
+import kotlinx.io.readByteArray
 import kotlinx.serialization.SerialName
 import kotlinx.serialization.Serializable
 import lightrag.core.LightRAG
+import lightrag.parser.DocumentParser
 
 /**
  * Represents the request body for inserting a single text document.
@@ -66,12 +72,36 @@ data class DeleteDocRequest(
  *
  * @param rag The LightRAG instance to be used for document operations.
  */
-fun Application.configureDocumentRoutes(rag: LightRAG) {
+fun Application.configureDocumentRoutes(rag: LightRAG, parser: DocumentParser = DocumentParser()) {
+    val uploadLimit = 20L * 1024 * 1024
     routing {
         route("/documents") {
             post("/upload") {
-                // Simplified upload handling
-                call.respond(InsertResponse("success", "File uploaded (mock)", "mock_track_id"))
+                try {
+                    var upload: Pair<String, ByteArray>? = null
+                    call.receiveMultipart(formFieldLimit = uploadLimit).forEachPart { part ->
+                        try {
+                            if (part is PartData.FileItem) {
+                                require(upload == null) { "Upload exactly one file" }
+                                val fileName = part.originalFileName.orEmpty().substringAfterLast('/').substringAfterLast('\\')
+                                require(fileName.isNotBlank()) { "File name is missing" }
+                                val bytes = part.provider().readBuffer(uploadLimit + 1).readByteArray()
+                                if (bytes.size > uploadLimit) throw UploadTooLargeException()
+                                upload = fileName to bytes
+                            }
+                        } finally {
+                            part.release()
+                        }
+                    }
+                    val (name, bytes) = requireNotNull(upload) { "A multipart file is required" }
+                    val content = parser.parse(name, bytes, call.request.queryParameters["engine"])
+                    val trackId = rag.insert(content, name)
+                    call.respond(InsertResponse("success", "File accepted", trackId))
+                } catch (_: UploadTooLargeException) {
+                    call.respond(HttpStatusCode.PayloadTooLarge, mapOf("status" to "error", "message" to "File exceeds 20 MiB"))
+                } catch (e: IllegalArgumentException) {
+                    call.respond(HttpStatusCode.BadRequest, mapOf("status" to "error", "message" to e.message.orEmpty()))
+                }
             }
 
             post("/text") {
@@ -120,9 +150,13 @@ fun Application.configureDocumentRoutes(rag: LightRAG) {
 
             delete("/delete_document") {
                 val request = call.receive<DeleteDocRequest>()
-                // Simplified deletion
                 val result = request.docIds.map { rag.deleteByDocId(it) }
-                call.respond(result)
+                val code = when {
+                    result.any { it["status"] == "conflict" } -> HttpStatusCode.Conflict
+                    result.isNotEmpty() && result.all { it["status"] == "not_found" } -> HttpStatusCode.NotFound
+                    else -> HttpStatusCode.OK
+                }
+                call.respond(code, result)
             }
 
             delete("/drop") {
@@ -132,3 +166,5 @@ fun Application.configureDocumentRoutes(rag: LightRAG) {
         }
     }
 }
+
+private class UploadTooLargeException : RuntimeException()

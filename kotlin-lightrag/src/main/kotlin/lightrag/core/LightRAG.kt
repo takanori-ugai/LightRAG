@@ -13,6 +13,9 @@ private val logger =
     io.github.oshai.kotlinlogging.KotlinLogging
         .logger {}
 
+internal val defaultRerankEnabled =
+    System.getenv("RERANK_BY_DEFAULT")?.equals("true", ignoreCase = true) ?: true
+
 /**
  * Parameters for a query.
  * @property mode The query mode.
@@ -61,9 +64,11 @@ data class QueryParam(
     @SerialName("user_prompt")
     val userPrompt: String? = null,
     @SerialName("enable_rerank")
-    val enableRerank: Boolean = true,
+    val enableRerank: Boolean = defaultRerankEnabled,
     @SerialName("include_references")
     val includeReferences: Boolean = false,
+    @SerialName("disable_user_prompt_prefix")
+    val disableUserPromptPrefix: Boolean = false,
 )
 
 class LightRAG(
@@ -104,12 +109,14 @@ class LightRAG(
      * Queries the LightRAG system.
      * @param query The query to execute.
      * @param param The query parameters.
+     * @param systemPrompt Optional system prompt. RAG modes use it as a template.
      * @return The query result.
      */
     suspend fun query(
         query: String,
         param: QueryParam,
-    ): QueryResult? = queryService.query(query, param)
+        systemPrompt: String? = null,
+    ): QueryResult? = queryService.query(query, param, systemPrompt)
 
     /**
      * Executes a query asynchronously within the provided scope.
@@ -122,7 +129,8 @@ class LightRAG(
         scope: CoroutineScope,
         query: String,
         param: QueryParam,
-    ): Deferred<QueryResult?> = scope.async { queryService.query(query, param) }
+        systemPrompt: String? = null,
+    ): Deferred<QueryResult?> = scope.async { queryService.query(query, param, systemPrompt) }
 
     /**
      * Gets the processing status of the documents.

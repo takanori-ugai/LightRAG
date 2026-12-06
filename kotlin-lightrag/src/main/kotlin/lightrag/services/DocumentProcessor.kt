@@ -4,6 +4,7 @@ import io.github.oshai.kotlinlogging.KotlinLogging
 import lightrag.core.types.DocProcessingStatus
 import lightrag.core.types.DocStatus
 import lightrag.operate.ChunkingResult
+import lightrag.operate.GraphMergeText
 import lightrag.operate.chunkingByTokenSize
 import lightrag.operate.extractEntities
 import lightrag.operate.mergeNodesAndEdges
@@ -38,7 +39,9 @@ class DocumentProcessor(
             globalConfig["chunk_overlap_token_size"] as? Int ?: DEFAULT_CHUNK_OVERLAP_TOKEN_SIZE
 
         pendingDocs.forEach { (docId, status) ->
-            processDocument(docId, status, chunkTokenSize, chunkOverlapTokenSize)
+            if (storageManager.fullDocs.getById(docId)?.manifest()?.graphPurged != true) {
+                processDocument(docId, status, chunkTokenSize, chunkOverlapTokenSize)
+            }
         }
     }
 
@@ -53,9 +56,15 @@ class DocumentProcessor(
             val content = fetchContentOrFail(docId) ?: return
             val chunks = chunkDocument(content, chunkTokenSize, chunkOverlapTokenSize)
             val chunksData = buildChunksData(chunks, docId, status.filePath)
+            val doc = checkNotNull(storageManager.fullDocs.getById(docId))
+            val manifest = DocumentManifest(chunksData.keys.toList())
+            storageManager.writeManifest(docId, doc, manifest)
             persistChunks(chunksData, status)
-            mergeExtractedEntities(chunksData)
+            storageManager.textChunks.indexDoneCallback()
+            mergeExtractedEntities(docId, doc, manifest, chunksData)
+            storageManager.persist()
             storageManager.docStatusStorage.upsert(mapOf(docId to mapOf("status" to DocStatus.PROCESSED.value)))
+            storageManager.docStatusStorage.indexDoneCallback()
         } catch (e: IllegalStateException) {
             handleProcessingError(docId, e)
         } catch (e: IllegalArgumentException) {
@@ -104,7 +113,7 @@ class DocumentProcessor(
     ): MutableMap<String, Map<String, Any>> {
         val chunksData = mutableMapOf<String, Map<String, Any>>()
         chunks.forEach { chunk ->
-            val chunkId = computeMd5(chunk.content)
+            val chunkId = computeMd5("$docId:${chunk.chunkOrderIndex}:${chunk.content}")
             chunksData[chunkId] =
                 mapOf(
                     "content" to chunk.content,
@@ -133,9 +142,16 @@ class DocumentProcessor(
         storageManager.chunksVdb.upsert(chunksVdbData)
     }
 
-    private suspend fun mergeExtractedEntities(chunksData: Map<String, Map<String, Any>>) {
-        val (nodes, edges) = extractEntities(chunksData, globalConfig)
+    private suspend fun mergeExtractedEntities(
+        docId: String,
+        doc: Map<String, Any>,
+        manifest: DocumentManifest,
+        chunksData: Map<String, Map<String, Any>>,
+    ) {
+        val (nodes, edges) = extractEntities(chunksData, globalConfig, tokenizer)
+        storageManager.writeManifest(docId, doc, manifest.copy(nodes = nodes, edges = edges))
 
+        val mergeText = GraphMergeText(globalConfig, tokenizer)
         mergeNodesAndEdges(
             nodes = nodes,
             edges = edges,
@@ -144,6 +160,8 @@ class DocumentProcessor(
             relationshipsVdb = storageManager.relationshipsVdb,
             fullEntities = storageManager.fullEntities,
             fullRelations = storageManager.fullRelations,
+            describe = mergeText::describe,
+            embeddingContent = mergeText::forEmbedding,
         )
     }
 
@@ -151,7 +169,7 @@ class DocumentProcessor(
         docId: String,
         e: Exception,
     ) {
-        e.printStackTrace()
+        logger.error(e) { "Document processing failed for $docId" }
         storageManager.docStatusStorage.upsert(
             mapOf(
                 docId to
@@ -161,5 +179,6 @@ class DocumentProcessor(
                     ),
             ),
         )
+        storageManager.docStatusStorage.indexDoneCallback()
     }
 }

@@ -20,6 +20,7 @@ import kotlinx.serialization.json.jsonPrimitive
 import kotlinx.serialization.json.longOrNull
 import lightrag.core.types.BaseKVStorage
 import lightrag.kg.json.KVEntry
+import lightrag.utils.writeSnapshot
 import java.io.File
 
 private val logger = KotlinLogging.logger {}
@@ -85,8 +86,10 @@ class JsonKVStorage(
                 }
             } catch (e: java.io.IOException) {
                 logger.error(e) { "I/O error loading KV storage from ${file.absolutePath}" }
+                throw e
             } catch (e: SerializationException) {
                 logger.error(e) { "Serialization error loading KV storage from ${file.absolutePath}" }
+                throw e
             }
         }
     }
@@ -98,12 +101,14 @@ class JsonKVStorage(
         mutex.withLock {
             try {
                 val content = json.encodeToString(data)
-                file.writeText(content)
+                file.writeSnapshot(content)
                 logger.debug { "Saved ${data.size} records to ${file.absolutePath}" }
             } catch (e: java.io.IOException) {
                 logger.error(e) { "I/O error saving KV storage to ${file.absolutePath}" }
+                throw e
             } catch (e: SerializationException) {
                 logger.error(e) { "Serialization error saving KV storage to ${file.absolutePath}" }
+                throw e
             }
         }
     }

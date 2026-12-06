@@ -26,6 +26,53 @@ LightRAG is a Retrieval-Augmented Generation (RAG) toolkit. This Kotlin module m
   - `Neo4jVectorStorage` – writes vectors/metadata as Neo4j nodes; uses `NEO4J_*` connection settings.
   - `Neo4jEmbeddingStoreVectorStorage` (alias `Neo4jEmbeddingStore`) – uses LangChain4j’s Neo4jEmbeddingStore with native vector indexes; honors `NEO4J_METADATA_PREFIX`, `NEO4J_AWAIT_INDEX_TIMEOUT`, `NEO4J_EMBEDDING_DIMENSION` plus the standard `NEO4J_*` vars.
 
+## Server configuration and document lifecycle
+
+The server accepts `WORKING_DIR` and `WORKSPACE` for file location and workspace isolation. With an empty workspace it uses the existing storage directory. Select the four storage families independently.
+
+| Variable | Kotlin implementations |
+| --- | --- |
+| `LIGHTRAG_KV_STORAGE` | `JsonKVStorage`, `Neo4jKVStorage` |
+| `LIGHTRAG_DOC_STATUS_STORAGE` | `JsonDocStatusStorage`, `Neo4jDocStatusStorage` |
+| `LIGHTRAG_GRAPH_STORAGE` | `InMemoryGraphStorage`, `Neo4jGraphStorage`, `MongoGraphStorage` |
+| `LIGHTRAG_VECTOR_STORAGE` | `InMemoryVectorStorage`, `Neo4jVectorStorage`, `Neo4jEmbeddingStoreVectorStorage` |
+
+Set `ENABLE_LLM_CACHE=true` to store query answers with the configured KV backend. The file-backed stores assume a single Kotlin process owns each workspace.
+
+`POST /documents/upload` accepts one multipart `file` up to 20 MiB. The Kotlin parsers read UTF-8 text, PDF text layers, and DOCX paragraphs. Use `?engine=legacy|native|mineru|docling` or a simple filename hint such as `report[docling].pdf`. Set `LIGHTRAG_PARSER_PYTHON` to the executable from a Python LightRAG installation to enable PPTX/XLSX, MinerU, Docling, and the Python native DOCX parser. MinerU and Docling use the Python parser's endpoint settings. The Kotlin index ingests the text from their sidecar blocks.
+
+`DELETE /documents/delete_document` removes document chunks, embeddings, and document metadata. It rebuilds shared graph records from the remaining documents' saved extraction contributions. The ingestion manifest is committed before chunk and graph writes. A purge keeps the manifest through graph, vector, chunk, and status cleanup so that a retry can finish an interrupted operation. Legacy documents without a manifest, or documents whose graph records moved outside it, return HTTP 409. Retain the source documents and reindex in a fresh workspace to create manifests for legacy data.
+
+Set `RERANK_BINDING` to `cohere`, `jina`, or `aliyun` to use that provider's request format and defaults, or to `null` to disable reranking. Override the endpoint and model with `RERANK_BINDING_HOST` and `RERANK_MODEL`. Setting only a host selects the Cohere-compatible format. `RERANK_BINDING_API_KEY` overrides the provider key (`COHERE_API_KEY`, `JINA_API_KEY`, or `DASHSCOPE_API_KEY`).
+
+For Cohere-compatible endpoints, `RERANK_ENABLE_CHUNKING=true` splits long candidates into token windows using `RERANK_MAX_TOKENS_PER_DOC` (default 4096). The maximum window score is used for each original candidate. `MIN_RERANK_SCORE` filters results before the final chunk and token limits. The API defaults to 0.0, which disables score filtering. `MAX_ASYNC_RERANK` bounds concurrent calls and `RERANK_TIMEOUT` sets their time budget in seconds. `RERANK_BY_DEFAULT` controls the default request behavior. A request can set `enable_rerank: false` to use the original retrieval order.
+
+### Query input and expansion
+
+RAG queries require a minimum weight of three. Chinese, Japanese, and Korean code points in the supported Unicode blocks count as two, and `bypass` accepts any non-blank prompt. The REST query accepts `hl_keywords` and `ll_keywords` as explicit search terms. If both lists are empty, keyword extraction uses the current question and caches usable results when the LLM cache is enabled.
+
+Ollama chat defaults to `mix`. Prefix a question with a mode such as `/local` or `/bypass`, or use `/localcontext` for context-only retrieval. Brackets supply response instructions, as in `/local[Use bullet points] Which documents describe the update?`.
+
+### JSON repair
+
+`lightrag.utils.JsonRepair.repair(text)` is a Kotlin/JVM JSON recovery function. It handles ordinary JSON values and common malformed input such as unquoted keys, single quotes, missing separators and closing delimiters, comments, and JSON wrapped in model prose or code fences. Keyword and entity/relation extraction use it when direct JSON decoding fails. Repair does not invoke Python. The Python package's schema-guided repair and streaming-specific modes have separate behavior.
+
+### Knowledge graph retrieval
+
+`KG_CHUNK_PICK_METHOD=VECTOR` ranks only chunks referenced by matching entities and relations against the original query. `WEIGHT` uses chunk frequency and the rank of the associated graph record. Vector selection falls back to weighted selection if stored vectors are missing. `RELATED_CHUNK_NUMBER` controls the per-group budget and defaults to 5. Set it to 0 to disable graph-related chunks while retaining direct vector chunks in `mix` mode.
+
+### Query context and citations
+
+Query limits apply to complete ranked chunks. The renderer checks the actual system prompt, question, JSON rows, and citation list against the token budget. Context and prompt previews use the same selection. If stored chunks have parent headings, `ENABLE_CONTENT_HEADINGS` includes their path in the context by default. Set `USER_PROMPT_PREFIX` to prepend instructions, or use `USER_PROMPT_PREFIX_FILE` to load a Markdown or text file from `PROMPT_DIR/user_prompt`. A request can suppress the prefix with `disable_user_prompt_prefix`. Set `include_references` on a JSON query to return the selected citation list.
+
+### Final prompts
+
+The Kotlin query API accepts `conversation_history` entries with `role` and `content`. The model receives the rendered system prompt, the history in its original order, and the current question. History is used for answer generation. Queries carrying history bypass the shared answer cache. `only_need_prompt` displays the system prompt and current question, matching the Python preview. The Kotlin core also accepts an optional `systemPrompt` argument on `query` and `aquery`; the context and response instructions are substituted into that template in RAG modes.
+
+### Knowledge graph generation
+
+A document's extraction records carry chunk IDs and source paths into the graph and vector stores. Set `MAX_GLEANING=0` to disable the follow-up extraction, which otherwise runs once per chunk when the request fits `MAX_EXTRACT_INPUT_TOKENS`. Description merging uses `FORCE_LLM_SUMMARY_ON_MERGE`, `SUMMARY_MAX_TOKENS`, `SUMMARY_CONTEXT_SIZE`, and `SUMMARY_LENGTH_RECOMMENDED`. Set `EMBEDDING_TOKEN_LIMIT` for your embedding model to cap indexed graph text while retaining the complete graph description.
+
 ## Using `LightRAG`
 ```kotlin
 val rag = LightRAG(

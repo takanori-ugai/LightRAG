@@ -1,7 +1,9 @@
 package lightrag.services
 
 import io.github.oshai.kotlinlogging.KotlinLogging
+import kotlinx.coroutines.sync.withLock
 import lightrag.core.types.DocStatus
+import lightrag.operate.GraphMergeText
 import lightrag.utils.generateTrackId
 import java.time.Instant
 
@@ -51,11 +53,11 @@ class IngestionService(
     suspend fun insert(
         input: List<String>,
         fileSources: List<String>? = null,
-    ): String {
+    ): String = storageManager.documentWriteLock.withLock {
         val trackId = generateTrackId("insert")
         pipelineEnqueueDocuments(input, trackId, fileSources)
         documentProcessor.pipelineProcessEnqueueDocuments()
-        return trackId
+        trackId
     }
 
     private suspend fun pipelineEnqueueDocuments(
@@ -65,8 +67,6 @@ class IngestionService(
     ): String {
         val uniqueContent = collectUniqueContent(input, filePaths)
         val uniqueNewDocIds = storageManager.docStatusStorage.filterKeys(uniqueContent.keys)
-
-        updateExistingDocs(uniqueContent, uniqueNewDocIds, trackId, filePaths)
 
         val newDocs = buildNewDocs(uniqueContent, uniqueNewDocIds, trackId)
         if (newDocs.isEmpty()) return trackId
@@ -94,37 +94,6 @@ class IngestionService(
             uniqueContent[md5] = content to path
         }
         return uniqueContent
-    }
-
-    private suspend fun updateExistingDocs(
-        uniqueContent: Map<String, Pair<String, String>>,
-        uniqueNewDocIds: Set<String>,
-        trackId: String,
-        filePaths: List<String>?,
-    ) {
-        val existingDocIds = uniqueContent.keys - uniqueNewDocIds
-        if (filePaths == null || existingDocIds.isEmpty()) return
-
-        val updates = mutableMapOf<String, Map<String, Any>>()
-        existingDocIds.forEach { docId ->
-            val (_, path) = uniqueContent[docId] ?: return@forEach
-            updates[docId] =
-                mapOf(
-                    "status" to DocStatus.PENDING.value,
-                    "track_id" to trackId,
-                    "file_path" to path,
-                    "updated_at" to Instant.now().toString(),
-                )
-        }
-        if (updates.isEmpty()) return
-
-        storageManager.docStatusStorage.upsert(updates)
-        storageManager.fullDocs.upsert(
-            updates.mapValues { (docId, _) ->
-                val (_, path) = uniqueContent[docId]!!
-                mapOf("file_path" to path)
-            },
-        )
     }
 
     private fun buildNewDocs(
@@ -157,23 +126,26 @@ class IngestionService(
         val fullDocsData =
             uniqueNewDocIds.associateWith { docId ->
                 val (content, path) = uniqueContent[docId]!!
-                mapOf("content" to content, "file_path" to path)
+                mapOf("content" to content, "file_path" to path).withManifest(DocumentManifest(emptyList()))
             }
         storageManager.fullDocs.upsert(fullDocsData)
-
+        storageManager.fullDocs.indexDoneCallback()
         storageManager.docStatusStorage.upsert(newDocs)
+        storageManager.docStatusStorage.indexDoneCallback()
     }
 
     /**
      * Rebuilds the derived storage if it is empty.
      */
-    suspend fun rebuildDerivedStorageIfEmpty() {
-        val processedDocs = storageManager.docStatusStorage.getDocsByStatus(DocStatus.PROCESSED)
+    suspend fun rebuildDerivedStorageIfEmpty() = storageManager.documentWriteLock.withLock {
+        val processedDocs = storageManager.docStatusStorage.getDocsByStatus(DocStatus.PROCESSED).keys.filter { docId ->
+            storageManager.fullDocs.getById(docId)?.manifest()?.graphPurged != true
+        }
         val graphEmpty = storageManager.chunkEntityRelationGraph.getAllNodes().isEmpty()
         val chunksEmpty = storageManager.textChunks.isEmpty()
 
         if (processedDocs.isEmpty() || (!graphEmpty && !chunksEmpty)) {
-            return
+            return@withLock
         }
 
         logger.warn { "Derived stores empty but processed docs exist. Rebuilding graph/vector/kvs from persisted full_docs." }
@@ -189,7 +161,7 @@ class IngestionService(
 
         // Mark processed docs back to pending and re-run pipeline
         val resetStatuses =
-            processedDocs.keys.associateWith {
+            processedDocs.associateWith {
                 mapOf(
                     "status" to DocStatus.PENDING.value,
                     "updated_at" to Instant.now().toString(),
@@ -210,8 +182,6 @@ class IngestionService(
      * @param docId The ID of the document to delete.
      * @return A map of the status.
      */
-    suspend fun deleteByDocId(docId: String): Map<String, String> {
-        storageManager.docStatusStorage.delete(listOf(docId))
-        return mapOf("status" to "success", "doc_id" to docId)
-    }
+    suspend fun deleteByDocId(docId: String): Map<String, String> =
+        storageManager.documentWriteLock.withLock { storageManager.purgeDocument(docId, GraphMergeText(globalConfig, tokenizer)) }
 }

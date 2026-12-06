@@ -336,19 +336,20 @@ class Neo4jVectorStorage(
     override suspend fun upsert(data: Map<String, Map<String, Any>>) {
         data.forEach { (id, metaMap) ->
             val meta = mapToMetadata(metaMap)
-            metadata[id] = meta
             val vec =
                 when {
                     meta.vector != null -> meta.vector
-                    meta.content != null -> embed(meta.content)
+                    meta.content != null -> embeddingFunc.embed(meta.content).content().vector().toList()
                     else -> emptyList()
                 }
+            check(meta.content == null || vec.isNotEmpty()) { "Embedding was empty for '$id' in '$namespace'" }
             if (vec.isEmpty()) {
                 logger.warn { "[$namespace/$workspace] No vector for id=$id; skipping persist" }
                 return@forEach
             }
-            vectors[id] = vec
             persistNode(id, vec, meta.raw)
+            vectors[id] = vec
+            metadata[id] = meta
         }
     }
 

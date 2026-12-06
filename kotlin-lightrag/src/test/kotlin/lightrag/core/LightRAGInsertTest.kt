@@ -46,7 +46,7 @@ class LightRAGInsertTest {
                 val graph = rag.storageManager.chunkEntityRelationGraph
                 val node = graph.getNode("Apple")
                 assertNotNull(node, "Node 'Apple' should exist in graph")
-                assertEquals("Organization", node["entity_type"])
+                assertEquals("organization", node["entity_type"])
 
                 val edge = graph.getEdge("Apple", "iPhone")
                 assertNotNull(edge, "Edge between 'Apple' and 'iPhone' should exist")

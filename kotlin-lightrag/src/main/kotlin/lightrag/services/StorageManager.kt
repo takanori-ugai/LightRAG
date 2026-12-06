@@ -1,19 +1,25 @@
 package lightrag.services
 
 import dev.langchain4j.model.embedding.EmbeddingModel
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
 import lightrag.core.AddonConfig
 import lightrag.core.types.BaseGraphStorage
 import lightrag.core.types.BaseKVStorage
 import lightrag.core.types.BaseVectorStorage
 import lightrag.core.types.DocStatusStorage
+import lightrag.core.types.StorageNameSpace
 import lightrag.kg.json.JsonDocStatusStorage
 import lightrag.kg.json.JsonKVStorage
 import lightrag.kg.memory.InMemoryGraphStorage
 import lightrag.kg.memory.InMemoryVectorStorage
 import lightrag.kg.mongo.MongoGraphStorage
+import lightrag.kg.neo4j.Neo4jDocStatusStorage
 import lightrag.kg.neo4j.Neo4jEmbeddingStoreVectorStorage
 import lightrag.kg.neo4j.Neo4jGraphStorage
+import lightrag.kg.neo4j.Neo4jKVStorage
 import lightrag.kg.neo4j.Neo4jVectorStorage
+import java.io.File
 
 /**
  * Central factory/wrapper that builds and exposes the configured storage implementations (KV, vector, and graph).
@@ -21,7 +27,7 @@ import lightrag.kg.neo4j.Neo4jVectorStorage
  */
 class StorageManager(
     workingDir: String,
-    embeddingModel: EmbeddingModel,
+    private val embeddingModel: EmbeddingModel,
     docStatusStorageOverride: DocStatusStorage? = null,
     fullDocsStorageOverride: BaseKVStorage? = null,
     textChunksStorageOverride: BaseKVStorage? = null,
@@ -31,91 +37,42 @@ class StorageManager(
     vectorStorageName: String = "InMemoryVectorStorage",
     addonConfig: AddonConfig = AddonConfig(),
     globalConfig: Map<String, Any?>,
+    workspace: String = "",
+    private val kvStorageName: String = "JsonKVStorage",
+    docStatusStorageName: String = "JsonDocStatusStorage",
+    enableLlmCache: Boolean = false,
+    cacheOverride: BaseKVStorage? = null,
 ) {
-    /**
+    internal val documentWriteLock = Mutex()
 
-     * The storage for document statuses.
+    init {
+        require(workspace.isEmpty() || workspace.matches(Regex("[A-Za-z][A-Za-z0-9_]*"))) {
+            "Workspace must start with a letter and contain only letters, digits, and underscores"
+        }
+    }
 
-     */
+    private val backendWorkspace = workspace.ifEmpty { "default" }
+    private val storageDir = if (workspace.isEmpty()) File(workingDir) else File(workingDir, workspace)
+    private val settings = globalConfig + ("working_dir" to storageDir.path) +
+        if (workspace.isEmpty()) emptyMap() else mapOf("workspace" to workspace)
+    private val fileSettings = mapOf("working_dir" to storageDir.path)
 
-    val docStatusStorage: DocStatusStorage =
+    private fun createKv(namespace: String): BaseKVStorage = when (kvStorageName) {
+        "JsonKVStorage" -> JsonKVStorage(namespace, backendWorkspace, fileSettings, embeddingModel)
+        "Neo4jKVStorage" -> Neo4jKVStorage(namespace, backendWorkspace, settings, embeddingModel)
+        else -> throw IllegalArgumentException("Unknown KV storage: $kvStorageName")
+    }
 
-        docStatusStorageOverride
-
-            ?: JsonDocStatusStorage(
-                namespace = "doc_status",
-                workspace = "default",
-                globalConfig = mapOf("working_dir" to workingDir),
-                embeddingFunc = embeddingModel,
-            )
-
-    /**
-
-     * The storage for full documents.
-
-     */
-
-    val fullDocs: BaseKVStorage =
-
-        fullDocsStorageOverride
-
-            ?: JsonKVStorage(
-                namespace = "full_docs",
-                workspace = "default",
-                globalConfig = mapOf("working_dir" to workingDir),
-                embeddingFunc = embeddingModel,
-            ) as BaseKVStorage // Explicitly cast to BaseKVStorage
-
-    /**
-
-     * The storage for text chunks.
-
-     */
-
-    val textChunks: BaseKVStorage =
-
-        textChunksStorageOverride
-
-            ?: JsonKVStorage(
-                namespace = "text_chunks",
-                workspace = "default",
-                globalConfig = mapOf("working_dir" to workingDir),
-                embeddingFunc = embeddingModel,
-            ) as BaseKVStorage // Explicitly cast to BaseKVStorage
-
-    /**
-
-     * The storage for full entities.
-
-     */
-
-    val fullEntities: BaseKVStorage =
-
-        fullEntitiesStorageOverride
-
-            ?: JsonKVStorage(
-                namespace = "full_entities",
-                workspace = "default",
-                globalConfig = mapOf("working_dir" to workingDir),
-                embeddingFunc = embeddingModel,
-            ) as BaseKVStorage // Explicitly cast to BaseKVStorage
-
-    /**
-
-     * The storage for full relations.
-
-     */
-
-    val fullRelations: BaseKVStorage =
-
-        fullRelationsStorageOverride
-
-            ?: JsonKVStorage(
-                namespace = "full_relations",
-                workspace = "default",
-                globalConfig = mapOf("working_dir" to workingDir),
-                embeddingFunc = embeddingModel,
-            ) as BaseKVStorage // Explicitly cast to BaseKVStorage
+    val docStatusStorage: DocStatusStorage = docStatusStorageOverride ?: when (docStatusStorageName) {
+        "JsonDocStatusStorage" -> JsonDocStatusStorage("doc_status", backendWorkspace, fileSettings, embeddingModel)
+        "Neo4jDocStatusStorage" -> Neo4jDocStatusStorage("doc_status", backendWorkspace, settings, embeddingModel)
+        else -> throw IllegalArgumentException("Unknown document-status storage: $docStatusStorageName")
+    }
+    val fullDocs: BaseKVStorage = fullDocsStorageOverride ?: createKv("full_docs")
+    val textChunks: BaseKVStorage = textChunksStorageOverride ?: createKv("text_chunks")
+    val fullEntities: BaseKVStorage = fullEntitiesStorageOverride ?: createKv("full_entities")
+    val fullRelations: BaseKVStorage = fullRelationsStorageOverride ?: createKv("full_relations")
+    val llmCache: BaseKVStorage? = cacheOverride ?: if (enableLlmCache) createKv("llm_response_cache") else null
 
     private fun createVectorStorage(
         namespace: String,
@@ -128,7 +85,7 @@ class StorageManager(
             "Neo4jEmbeddingStoreVectorStorage", "Neo4jEmbeddingStore" -> {
                 Neo4jEmbeddingStoreVectorStorage(
                     namespace = namespace,
-                    workspace = "default",
+                    workspace = backendWorkspace,
                     globalConfig = globalConfig,
                     embeddingFunc = embeddingModel,
                     cosineThreshold = addonConfig.cosineBetterThreshold,
@@ -138,22 +95,24 @@ class StorageManager(
             "Neo4jVectorStorage" -> {
                 Neo4jVectorStorage(
                     namespace = namespace,
-                    workspace = "default",
+                    workspace = backendWorkspace,
                     globalConfig = globalConfig,
                     embeddingFunc = embeddingModel,
                     cosineThreshold = addonConfig.cosineBetterThreshold,
                 )
             }
 
-            else -> {
+            "InMemoryVectorStorage" -> {
                 InMemoryVectorStorage(
                     namespace = namespace,
-                    workspace = "default",
+                    workspace = backendWorkspace,
                     embeddingFunc = embeddingModel,
                     globalConfig = globalConfig,
                     cosineThreshold = addonConfig.cosineBetterThreshold,
                 )
             }
+
+            else -> throw IllegalArgumentException("Unknown vector storage: $vectorStorageName")
         }
 
     /**
@@ -162,7 +121,7 @@ class StorageManager(
 
      */
 
-    val chunksVdb: BaseVectorStorage = createVectorStorage("chunks_vdb", vectorStorageName, globalConfig, embeddingModel, addonConfig)
+    val chunksVdb: BaseVectorStorage = createVectorStorage("chunks_vdb", vectorStorageName, settings, embeddingModel, addonConfig)
 
     /**
 
@@ -170,7 +129,7 @@ class StorageManager(
 
      */
 
-    val entitiesVdb: BaseVectorStorage = createVectorStorage("entities_vdb", vectorStorageName, globalConfig, embeddingModel, addonConfig)
+    val entitiesVdb: BaseVectorStorage = createVectorStorage("entities_vdb", vectorStorageName, settings, embeddingModel, addonConfig)
 
     /**
 
@@ -179,7 +138,7 @@ class StorageManager(
      */
 
     val relationshipsVdb: BaseVectorStorage =
-        createVectorStorage("relationships_vdb", vectorStorageName, globalConfig, embeddingModel, addonConfig)
+        createVectorStorage("relationships_vdb", vectorStorageName, settings, embeddingModel, addonConfig)
 
     /**
 
@@ -187,41 +146,17 @@ class StorageManager(
 
      */
 
-    val chunkEntityRelationGraph: BaseGraphStorage =
-
-        when (graphStorageName) {
-
-            "MongoGraphStorage" -> {
-
-                MongoGraphStorage(
-                    namespace = "chunk_entity_relation_graph",
-                    globalConfig = globalConfig,
-                    embeddingFunc = embeddingModel,
-                )
-            }
-
-            "Neo4jGraphStorage" -> {
-
-                Neo4jGraphStorage(
-                    namespace = "chunk_entity_relation_graph",
-                    globalConfig = globalConfig,
-                    embeddingFunc = embeddingModel,
-                )
-            }
-
-            else -> {
-                val graphGlobalConfig =
-                    globalConfig
-                        .filterValues { it != null }
-                        .mapValues { it.value as Any }
-                InMemoryGraphStorage(
-                    namespace = "chunk_entity_relation_graph",
-                    workspace = "default",
-                    globalConfig = graphGlobalConfig,
-                    embeddingFunc = embeddingModel,
-                )
-            }
-        }
+    val chunkEntityRelationGraph: BaseGraphStorage = when (graphStorageName) {
+        "MongoGraphStorage" -> MongoGraphStorage("chunk_entity_relation_graph", settings, embeddingModel)
+        "Neo4jGraphStorage" -> Neo4jGraphStorage("chunk_entity_relation_graph", settings, embeddingModel)
+        "InMemoryGraphStorage" -> InMemoryGraphStorage(
+            "chunk_entity_relation_graph",
+            backendWorkspace,
+            fileSettings,
+            embeddingModel,
+        )
+        else -> throw IllegalArgumentException("Unknown graph storage: $graphStorageName")
+    }
 
     /**
 
@@ -247,47 +182,30 @@ class StorageManager(
 
     val graphStorage: BaseGraphStorage = chunkEntityRelationGraph
 
+    private val storages: List<StorageNameSpace> = listOfNotNull(
+        fullDocs, textChunks, fullEntities, fullRelations, chunkEntityRelationGraph,
+        chunksVdb, entitiesVdb, relationshipsVdb, docStatusStorage, llmCache,
+    ).distinct()
+
     suspend fun initialize() {
-        docStatusStorage.initialize()
-
-        fullDocs.initialize()
-
-        textChunks.initialize()
-
-        fullEntities.initialize()
-
-        fullRelations.initialize()
-
-        chunkEntityRelationGraph.initialize()
-
-        chunksVdb.initialize()
-
-        entitiesVdb.initialize()
-
-        relationshipsVdb.initialize()
+        storages.forEach { it.initialize() }
     }
 
     suspend fun persist() {
-        docStatusStorage.indexDoneCallback()
-
-        fullDocs.indexDoneCallback()
-
-        textChunks.indexDoneCallback()
-
-        fullEntities.indexDoneCallback()
-
-        fullRelations.indexDoneCallback()
-
-        chunkEntityRelationGraph.indexDoneCallback()
-
-        chunksVdb.indexDoneCallback()
-
-        entitiesVdb.indexDoneCallback()
-
-        relationshipsVdb.indexDoneCallback()
+        storages.forEach { it.indexDoneCallback() }
     }
 
-    suspend fun drop(): Map<String, Map<String, String>> =
+    suspend fun close() = documentWriteLock.withLock {
+        var failure = runCatching { persist() }.exceptionOrNull()
+        for (storage in storages.asReversed()) {
+            val closeError = runCatching { storage.finalize() }.exceptionOrNull() ?: continue
+            if (failure == null) failure = closeError else failure.addSuppressed(closeError)
+        }
+        failure?.let { throw it }
+        Unit
+    }
+
+    suspend fun drop(): Map<String, Map<String, String>> = documentWriteLock.withLock {
         mapOf(
             "doc_status" to docStatusStorage.drop(),
             "full_docs" to fullDocs.drop(),
@@ -298,5 +216,6 @@ class StorageManager(
             "chunks_vdb" to chunksVdb.drop(),
             "entities_vdb" to entitiesVdb.drop(),
             "relationships_vdb" to relationshipsVdb.drop(),
-        )
+        ) + (llmCache?.let { mapOf("llm_response_cache" to it.drop()) } ?: emptyMap())
+    }
 }

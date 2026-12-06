@@ -285,10 +285,11 @@ class Neo4jEmbeddingStoreVectorStorage(
             val vector =
                 when {
                     providedVector != null -> providedVector
-                    content != null -> embed(content)
+                    content != null -> embeddingFunc.embed(content).content().vector().toList()
                     else -> emptyList()
                 }
 
+            check(content == null || vector.isNotEmpty()) { "Embedding was empty for '$id' in '$namespace'" }
             if (vector.isEmpty()) {
                 logger.warn { "[$namespace/$workspace] Skipping upsert for id=$id: no vector content." }
                 return@forEach

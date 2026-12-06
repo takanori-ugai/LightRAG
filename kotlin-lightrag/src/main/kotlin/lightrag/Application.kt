@@ -1,6 +1,7 @@
 package lightrag
 
 import dev.langchain4j.model.chat.ChatModel
+import dev.langchain4j.model.chat.StreamingChatModel
 import io.github.oshai.kotlinlogging.KotlinLogging
 import io.ktor.serialization.kotlinx.json.json
 import io.ktor.server.application.Application
@@ -28,6 +29,7 @@ import lightrag.api.routers.configureOllamaRoutes
 import lightrag.api.routers.configureQueryRoutes
 import lightrag.core.LightRAG
 import lightrag.di.appModule
+import lightrag.parser.DocumentParser
 import lightrag.services.StorageManager
 import lightrag.utils.AnyValueSerializer
 import org.koin.ktor.ext.inject
@@ -71,17 +73,18 @@ fun Application.module() {
     val rag by inject<LightRAG>()
     val storageManager by inject<StorageManager>()
     val chatModel by inject<ChatModel>()
+    val streamingChatModel by inject<StreamingChatModel>()
 
     val resetStorage = System.getenv("LIGHTRAG_RESET_STORAGE")?.equals("true", ignoreCase = true) == true
+    runBlocking { storageManager.initialize() }
     if (resetStorage) {
-        logger.warn { "LIGHTRAG_RESET_STORAGE=true detected. Dropping all persisted stores before initialization." }
+        logger.warn { "LIGHTRAG_RESET_STORAGE=true detected. Dropping all configured stores." }
         runBlocking { storageManager.drop() }
     }
 
-    runBlocking { storageManager.initialize() }
     runBlocking { rag.rebuildDerivedStorageIfEmpty() }
     environment.monitor.subscribe(ApplicationStopping) {
-        runBlocking { storageManager.persist() }
+        runBlocking { storageManager.close() }
     }
 
     routing {
@@ -91,8 +94,8 @@ fun Application.module() {
         get("/app") { call.respondRedirect("/ui/index.html") }
     }
 
-    configureDocumentRoutes(rag)
+    configureDocumentRoutes(rag, DocumentParser(System.getenv("LIGHTRAG_PARSER_PYTHON")))
     configureQueryRoutes(rag)
     configureGraphRoutes(rag)
-    configureOllamaRoutes(rag, chatModel)
+    configureOllamaRoutes(rag, chatModel, streamingChatModel)
 }

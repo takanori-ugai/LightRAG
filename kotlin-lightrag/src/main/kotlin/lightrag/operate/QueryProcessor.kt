@@ -1,30 +1,25 @@
 package lightrag.operate
 
-import dev.langchain4j.data.message.SystemMessage
-import dev.langchain4j.data.message.UserMessage
+import dev.langchain4j.data.embedding.Embedding
+import dev.langchain4j.data.segment.TextSegment
 import dev.langchain4j.model.chat.ChatModel
 import dev.langchain4j.model.chat.StreamingChatModel
-import dev.langchain4j.model.chat.response.ChatResponse
-import dev.langchain4j.model.chat.response.StreamingChatResponseHandler
-import dev.langchain4j.service.AiServices
-import dev.langchain4j.service.output.OutputParsingException
+import dev.langchain4j.model.embedding.EmbeddingModel
+import dev.langchain4j.model.output.FinishReason
 import io.github.oshai.kotlinlogging.KotlinLogging
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.async
-import kotlinx.coroutines.awaitAll
 import kotlinx.coroutines.coroutineScope
-import kotlinx.coroutines.flow.flow
 import kotlinx.serialization.SerialName
 import kotlinx.serialization.Serializable
+import kotlinx.serialization.json.Json
 import lightrag.core.CacheData
-import lightrag.core.Constants
 import lightrag.core.QueryParam
 import lightrag.core.QueryParamCache
 import lightrag.core.QueryResult
 import lightrag.core.types.BaseGraphStorage
 import lightrag.core.types.BaseKVStorage
 import lightrag.core.types.BaseVectorStorage
-import lightrag.llm.KeywordExtractor
-import lightrag.utils.JsonUtils
 import lightrag.utils.Prompts
 import lightrag.utils.computeMd5
 
@@ -38,6 +33,7 @@ private val logger = KotlinLogging.logger {}
 data class ContextResult(
     val contextStr: String,
     val rawData: Map<String, Any?>?,
+    val systemPrompt: String = "",
 )
 
 /**
@@ -122,6 +118,7 @@ data class PerformKgSearchResult(
     val finalEntities: List<Map<String, Any>>,
     val finalRelations: List<Map<String, Any>>,
     val vectorChunks: List<Map<String, Any>>,
+    val queryEmbedding: List<Float>? = null,
 )
 
 /**
@@ -135,7 +132,11 @@ class QueryProcessor(
     private val chatModel: ChatModel,
     private val hashingKv: BaseKVStorage?,
     private val globalConfig: Map<String, Any?>,
+    private val tokenizer: ((String) -> List<Int>)? = null,
+    private val streamingChatModel: StreamingChatModel? = null,
 ) {
+    private val keywordExpansion = QueryKeywords(chatModel, hashingKv, globalConfig)
+
     /**
      * Executes a knowledge-graph-aware query, optionally streaming responses, and returns the generated result.
      * @param query raw user query
@@ -152,17 +153,23 @@ class QueryProcessor(
         val earlyResult = handleEmptyQuery(query)
         if (earlyResult != null) return earlyResult
 
-        val (hlKeywords, llKeywords) = getKeywordsFromQuery(query, queryParam)
+        val (hlKeywords, llKeywords) = keywordExpansion.resolve(query, queryParam)
+        if (hlKeywords.isEmpty() && llKeywords.isEmpty() && query.codePointCount(0, query.length) >= 50) {
+            return QueryResult(content = Prompts.FAIL_RESPONSE)
+        }
         val effectiveParam = applyKeywordsToQueryParam(query, queryParam, hlKeywords, llKeywords)
 
-        val contextResult = getContextStrForQuery(query, effectiveParam, chunksVdb)
-        val sysPrompt = buildSystemPrompt(systemPrompt, effectiveParam, contextResult.contextStr)
+        val contextResult = getContextStrForQuery(query, effectiveParam, chunksVdb, systemPrompt)
+        if (contextResult.contextStr.isEmpty()) return null
+        val sysPrompt = contextResult.systemPrompt
+        if (effectiveParam.onlyNeedPrompt) return QueryResult(content = previewAnswerPrompt(sysPrompt, query), rawData = contextResult.rawData)
         if (effectiveParam.onlyNeedContext) return QueryResult(content = contextResult.contextStr, rawData = contextResult.rawData)
-        if (effectiveParam.onlyNeedPrompt) return QueryResult(content = "$sysPrompt\n\n---\n\n$query", rawData = contextResult.rawData)
 
-        val cacheKeys = buildCacheKeys(effectiveParam, query)
-        val cached = readCachedResponse(cacheKeys.argsHash, contextResult.rawData)
-        if (cached != null) return cached
+        val cacheKeys = buildCacheKeys(effectiveParam, query, sysPrompt)
+        if (effectiveParam.conversationHistory.isEmpty()) {
+            val cached = readCachedResponse(cacheKeys.argsHash, contextResult.rawData)
+            if (cached != null) return cached
+        }
 
         val response =
             if (effectiveParam.stream) {
@@ -186,7 +193,6 @@ class QueryProcessor(
         hlKeywords: List<String>,
         llKeywords: List<String>,
     ): QueryParam {
-        var resolvedHlKeywords = hlKeywords
         var resolvedLlKeywords = llKeywords
         if (llKeywords.isEmpty() && queryParam.mode in listOf("local", "hybrid", "mix")) {
             logger.warn { "low_level_keywords is empty" }
@@ -198,7 +204,7 @@ class QueryProcessor(
             logger.warn { "Both keyword lists are empty; falling back to original query text" }
             resolvedLlKeywords = listOf(query)
         }
-        return queryParam.copy(hlKeywords = resolvedHlKeywords, llKeywords = resolvedLlKeywords)
+        return queryParam.copy(hlKeywords = hlKeywords, llKeywords = resolvedLlKeywords)
     }
 
     private fun buildSystemPrompt(
@@ -206,12 +212,10 @@ class QueryProcessor(
         queryParam: QueryParam,
         contextStr: String,
     ): String {
-        val sysPromptTemplate = systemPrompt ?: Prompts.RAG_RESPONSE
-        val userPromptStr = queryParam.userPrompt?.let { "\n\n$it" } ?: "n/a"
-        return sysPromptTemplate
-            .replace("{response_type}", queryParam.responseType ?: "Multiple Paragraphs")
-            .replace("{user_prompt}", userPromptStr)
-            .replace("{context_data}", contextStr)
+        val template = systemPrompt?.takeIf { it.isNotEmpty() }
+            ?: (globalConfig["system_prompt_template"] as? String)?.takeIf { it.isNotEmpty() }
+            ?: Prompts.RAG_RESPONSE
+        return renderQuerySystemPrompt(template, queryParam, globalConfig, contextStr)
     }
 
     private data class CacheKeys(
@@ -223,6 +227,7 @@ class QueryProcessor(
     private fun buildCacheKeys(
         queryParam: QueryParam,
         query: String,
+        systemPrompt: String,
     ): CacheKeys {
         val hlKeywordsStr = queryParam.hlKeywords.joinToString(", ")
         val llKeywordsStr = queryParam.llKeywords.joinToString(", ")
@@ -240,6 +245,7 @@ class QueryProcessor(
                 llKeywordsStr,
                 queryParam.userPrompt ?: "",
                 queryParam.enableRerank.toString(),
+                computeMd5(systemPrompt),
             ).joinToString("|")
         val argsHash = "kg_query_cache_${computeMd5(cacheSeed)}"
         return CacheKeys(argsHash, hlKeywordsStr, llKeywordsStr)
@@ -263,50 +269,16 @@ class QueryProcessor(
         sysPrompt: String,
         cacheKeys: CacheKeys,
     ): QueryResult? {
-        val streamingModel = chatModel as? StreamingChatModel
+        val streamingModel = streamingChatModel ?: chatModel as? StreamingChatModel
         if (streamingModel == null) {
             logger.error { "Streaming is requested but the model does not support it." }
             return null
         }
-
-        logger.trace { "SysPrompt :$sysPrompt" }
-        logger.trace { "UserQuery :$query" }
-        val responseIterator =
-            flow {
-                val fullResponse = StringBuilder()
-                val blockingQueue = java.util.concurrent.LinkedBlockingQueue<String>()
-                val finalResponse = java.util.concurrent.CompletableFuture<ChatResponse>()
-
-                streamingModel.chat(
-                    listOf(SystemMessage(sysPrompt), UserMessage(query)),
-                    object : StreamingChatResponseHandler {
-                        override fun onPartialResponse(partialResponse: String) {
-                            blockingQueue.put(partialResponse)
-                            fullResponse.append(partialResponse)
-                        }
-
-                        override fun onCompleteResponse(response: ChatResponse) {
-                            blockingQueue.put("___END___")
-                            finalResponse.complete(response)
-                        }
-
-                        override fun onError(error: Throwable) {
-                            blockingQueue.put("___END___")
-                            finalResponse.completeExceptionally(error)
-                        }
-                    },
-                )
-
-                while (true) {
-                    val token = blockingQueue.take()
-                    if (token == "___END___") break
-                    emit(token)
-                }
-                finalResponse.get()
-
-                saveQueryCache(cacheKeys, fullResponse.toString(), query, queryParam)
-            }
-        return QueryResult(responseIterator = responseIterator, isStreaming = true)
+        val messages = buildAnswerMessages(sysPrompt, query, queryParam.conversationHistory)
+        val response = streamAnswer(streamingModel, messages) { content ->
+            saveQueryCache(cacheKeys, content, query, queryParam)
+        }
+        return QueryResult(responseIterator = response, isStreaming = true)
     }
 
     private suspend fun handleNonStreamingResponse(
@@ -315,39 +287,19 @@ class QueryProcessor(
         sysPrompt: String,
         cacheKeys: CacheKeys,
     ): QueryResult {
-        val responseText =
-            try {
-                logger.trace { "SysPrompt :$sysPrompt" }
-                logger.trace { "UserQuery :$query" }
-                val chatResponse = chatModel.chat(listOf(SystemMessage(sysPrompt), UserMessage(query)))
-                chatResponse.aiMessage()?.text() ?: ""
-            } catch (e: IllegalStateException) {
-                logger.error(e) { "Illegal state generating response in kgQuery" }
-                "Error generating response."
-            } catch (e: IllegalArgumentException) {
-                logger.error(e) { "Invalid argument generating response in kgQuery" }
-                "Error generating response."
-            }
-
-        saveQueryCache(cacheKeys, responseText, query, queryParam)
-        val trimmed = trimResponse(sysPrompt, query, responseText)
-        return QueryResult(content = trimmed)
-    }
-
-    private fun trimResponse(
-        sysPrompt: String,
-        query: String,
-        responseText: String,
-    ): String {
-        if (responseText.length <= sysPrompt.length) return responseText
-        return responseText
-            .replace(sysPrompt, "")
-            .replace("user", "")
-            .replace("model", "")
-            .replace(query, "")
-            .replace("<system>", "")
-            .replace("</system>", "")
-            .trim()
+        val messages = buildAnswerMessages(sysPrompt, query, queryParam.conversationHistory)
+        val response = try {
+            chatModel.chat(messages)
+        } catch (e: IllegalStateException) {
+            logger.error(e) { "Illegal state generating response in kgQuery" }
+            return QueryResult(content = "Error generating response.")
+        } catch (e: IllegalArgumentException) {
+            logger.error(e) { "Invalid input generating response in kgQuery" }
+            return QueryResult(content = "Error generating response.")
+        }
+        val text = stripEchoedPrompt(response.aiMessage()?.text().orEmpty(), sysPrompt, query)
+        if (response.finishReason() != FinishReason.LENGTH) saveQueryCache(cacheKeys, text, query, queryParam)
+        return QueryResult(content = text)
     }
 
     private suspend fun saveQueryCache(
@@ -356,6 +308,7 @@ class QueryProcessor(
         query: String,
         queryParam: QueryParam,
     ) {
+        if (queryParam.conversationHistory.isNotEmpty()) return
         if (hashingKv == null || globalConfig["enable_llm_cache"] as? Boolean != true) return
         val queryParamDict =
             QueryParamCache(
@@ -384,117 +337,120 @@ class QueryProcessor(
         )
     }
 
-    private suspend fun getKeywordsFromQuery(
-        query: String,
-        queryParam: QueryParam,
-    ): Pair<List<String>, List<String>> {
-        if (queryParam.hlKeywords.isNotEmpty() || queryParam.llKeywords.isNotEmpty()) {
-            return queryParam.hlKeywords to queryParam.llKeywords
-        }
-        return extractKeywordsOnly(query)
-    }
-
-    private suspend fun extractKeywordsOnly(text: String): Pair<List<String>, List<String>> {
-        val language = globalConfig["language"] as? String ?: "English"
-        val examples =
-            globalConfig["keyword_examples"] as? String
-                ?: Prompts.KEYWORDS_EXTRACTION_EXAMPLES.joinToString("\n\n")
-
-        val keywordExtractor = AiServices.create(KeywordExtractor::class.java, chatModel)
-
-        return try {
-            val keywordsResult = keywordExtractor.extract(text, language, examples)
-            keywordsResult.highLevelKeywords to keywordsResult.lowLevelKeywords
-        } catch (e: OutputParsingException) {
-            logger.warn(e) { "Failed to parse keywords from LLM response; defaulting to empty keywords" }
-            emptyList<String>() to emptyList()
-        } catch (e: IllegalStateException) {
-            logger.error(e) { "Failed to parse keywords from LLM response due to illegal state" }
-            emptyList<String>() to emptyList()
-        } catch (e: IllegalArgumentException) {
-            logger.error(e) { "Failed to parse keywords from LLM response due to invalid input" }
-            emptyList<String>() to emptyList()
-        }
-    }
-
     private suspend fun getContextStrForQuery(
         query: String,
         queryParam: QueryParam,
         chunksVdb: BaseVectorStorage?,
+        systemPrompt: String?,
     ): ContextResult {
         val searchResult = performKgSearch(query, queryParam, chunksVdb)
-        val entities = searchResult.finalEntities
-        val relations = searchResult.finalRelations
+        var entities = fitPrefix(searchResult.finalEntities, queryParam.maxEntityTokens, ::buildEntitiesStr)
+        var relations = fitPrefix(searchResult.finalRelations, queryParam.maxRelationTokens, ::buildRelationsStr)
+        val availableTokens = queryParam.maxTotalTokens - (tokenizer?.invoke(query)?.size ?: 0)
+        fun graphOnlyPrompt(): String =
+            buildSystemPrompt(systemPrompt, queryParam, renderContext(buildEntitiesStr(entities), buildRelationsStr(relations), "", ""))
 
-        val chunkPickMethod =
-            (globalConfig["kg_chunk_pick_method"] as? String)?.uppercase() ?: "SOURCE_ID"
-        val entityChunks =
-            findRelatedTextUnitFromEntities(
-                entities,
-                chunksVdb,
-                queryParam.chunkTopK,
-                chunkPickMethod,
-            )
-        val relationChunks =
-            findRelatedTextUnitFromRelations(
-                relations,
-                entityChunks,
-                chunksVdb,
-                queryParam.chunkTopK,
-                chunkPickMethod,
-            )
-        var allChunks = (entityChunks + relationChunks).distinctBy { it["id"] }
-        if (allChunks.isEmpty() && searchResult.vectorChunks.isNotEmpty()) {
-            allChunks = searchResult.vectorChunks
+        if (tokenizer != null) {
+            while (tokenizer(graphOnlyPrompt()).size > availableTokens) {
+                when {
+                    relations.isNotEmpty() -> relations = relations.dropLast(1)
+                    entities.isNotEmpty() -> entities = entities.dropLast(1)
+                    else -> return ContextResult("", null)
+                }
+            }
         }
 
-        val entitiesStr = buildEntitiesStr(entities)
-        val relationsStr = buildRelationsStr(relations, queryParam.topK)
-        val textChunksStr = buildTextChunksStr(allChunks)
-        val referenceListStr = buildReferenceListStr(allChunks)
+        val chunkPickMethod = (globalConfig["kg_chunk_pick_method"] as? String)?.uppercase() ?: "VECTOR"
+        val relatedLimit = (globalConfig["related_chunk_number"] as? Number)?.toInt() ?: 5
+        val queryEmbedding by lazy {
+            searchResult.queryEmbedding?.let { Embedding.from(it.toFloatArray()) }
+                ?: requireNotNull(chunksVdb).embeddingFunc.embed(query).content()
+        }
+        val entityChunks = selectGraphChunks(entities, emptySet(), relatedLimit, chunkPickMethod, chunksVdb, "entity") {
+            queryEmbedding
+        }
+        val relationChunks = selectGraphChunks(
+            relations, entityChunks.mapNotNull(::chunkId).toSet(), relatedLimit, chunkPickMethod, chunksVdb, "relation",
+        ) { queryEmbedding }
+        val allChunks = interleave(searchResult.vectorChunks, entityChunks, relationChunks)
+            .mapNotNull { chunk ->
+                val id = chunkId(chunk)
+                if (id == null || chunk["content"] !is String) null else chunk + ("chunk_id" to id)
+            }.distinctBy(::chunkId)
+        val annotated = attachContextHeadings(allChunks, globalConfig, textChunksDb, tokenizer)
+        val rankedChunks = rerankChunks(query, annotated, queryParam, globalConfig)
+        val entitiesText = buildEntitiesStr(entities)
+        val relationsText = buildRelationsStr(relations)
+        val rendered = fitQueryContext(
+            rankedChunks, query, queryParam.maxTotalTokens, tokenizer,
+            renderContext = { rows, references -> renderContext(entitiesText, relationsText, rows, references) },
+            renderPrompt = { context -> buildSystemPrompt(systemPrompt, queryParam, context) },
+        ) ?: return ContextResult("", null)
+        if (entities.isEmpty() && relations.isEmpty() && rendered.chunks.isEmpty()) {
+            return ContextResult("", null)
+        }
 
-        val contextContent =
-            Prompts.KG_QUERY_CONTEXT
-                .replace("{entities_str}", entitiesStr)
-                .replace("{relations_str}", relationsStr)
-                .replace("{text_chunks_str}", textChunksStr)
-                .replace("{reference_list_str}", referenceListStr)
-
-        val rawData = mapOf("entities" to entities, "relations" to relations, "chunks" to allChunks)
-        return ContextResult(contextStr = contextContent, rawData = rawData)
+        val rawData = convertToJsonFormat(
+            entities, relations, rendered.chunks, rendered.references, queryParam.mode,
+            metadata = mapOf(
+                "keywords" to mapOf("high_level" to queryParam.hlKeywords, "low_level" to queryParam.llKeywords),
+                "processing_info" to mapOf(
+                    "total_entities_found" to searchResult.finalEntities.size,
+                    "total_relations_found" to searchResult.finalRelations.size,
+                    "final_entities_count" to entities.size,
+                    "final_relations_count" to relations.size,
+                    "total_chunks_merged" to allChunks.size,
+                    "entities_after_truncation" to entities.size,
+                    "relations_after_truncation" to relations.size,
+                    "merged_chunks_count" to allChunks.size,
+                    "final_chunks_count" to rendered.chunks.size,
+                ),
+            ),
+        )
+        return ContextResult(contextStr = rendered.context, rawData = rawData, systemPrompt = rendered.prompt)
     }
+
+    private fun <T> fitPrefix(
+        records: List<T>,
+        maxTokens: Int,
+        render: (List<T>) -> String,
+    ): List<T> {
+        val countTokens = tokenizer ?: return records
+        for (size in records.size downTo 1) {
+            val prefix = records.subList(0, size)
+            if (countTokens(render(prefix)).size <= maxTokens) return prefix
+        }
+        return emptyList()
+    }
+
+    private fun renderContext(entities: String, relations: String, rows: String, references: String): String =
+        renderQueryTemplate(Prompts.KG_QUERY_CONTEXT, mapOf(
+            "entities_str" to entities,
+            "relations_str" to relations,
+            "text_chunks_str" to rows,
+            "reference_list_str" to references,
+        ))
 
     private fun buildEntitiesStr(entities: List<Map<String, Any>>): String =
         entities.joinToString("\n") { entity ->
-            val content = (entity["content"] ?: entity["description"] ?: "").toString()
-            """{ "entity_name": "${entity["entity_name"]}", "content": "${
-                JsonUtils.escape(content)
-            }" }"""
+            Json.encodeToString(mapOf(
+                "entity" to entity["entity_name"].toString(),
+                "type" to (entity["entity_type"] ?: "UNKNOWN").toString(),
+                "description" to (entity["description"] ?: entity["content"] ?: "").toString(),
+            ))
         }
 
-    private fun buildRelationsStr(
-        relations: List<Map<String, Any>>,
-        topK: Int,
-    ): String =
-        relations.take(topK).joinToString("\n") { relation ->
-            """{ "src_id": "${relation["src_id"]}", "tgt_id": "${relation["tgt_id"]}", "content": "${
-                JsonUtils.escape((relation["description"] ?: "").toString())
-            }" }"""
+    private fun buildRelationsStr(relations: List<Map<String, Any>>): String =
+        relations.joinToString("\n") { relation ->
+            Json.encodeToString(mapOf(
+                "entity1" to relation["src_id"].toString(),
+                "entity2" to relation["tgt_id"].toString(),
+                "description" to (relation["description"] ?: "").toString(),
+            ))
         }
 
-    private fun buildTextChunksStr(allChunks: List<Map<String, Any>>): String =
-        allChunks
-            .mapIndexed { index, chunk ->
-                val content = chunk["content"]?.toString() ?: ""
-                """{ "reference_id": "${index + 1}", "content": "${JsonUtils.escape(content)}" }"""
-            }.joinToString("\n")
-
-    private fun buildReferenceListStr(allChunks: List<Map<String, Any>>): String =
-        allChunks
-            .mapIndexed { index, chunk ->
-                val filePath = chunk["file_path"] ?: "unknown_source"
-                "[${index + 1}] $filePath"
-            }.joinToString("\n")
+    private fun chunkId(chunk: Map<String, Any>): String? =
+        (chunk["chunk_id"] as? String)?.takeIf { it.isNotEmpty() } ?: chunk["id"] as? String
 
     private suspend fun performKgSearch(
         query: String,
@@ -502,67 +458,70 @@ class QueryProcessor(
         chunksVdb: BaseVectorStorage?,
     ): PerformKgSearchResult =
         coroutineScope {
-            var localEntities = emptyList<Map<String, Any>>()
-            var localRelations = emptyList<Map<String, Any>>()
-            var globalEntities = emptyList<Map<String, Any>>()
-            var globalRelations = emptyList<Map<String, Any>>()
-            var vectorChunks = emptyList<Map<String, Any>>()
-
-            val localSearch =
-                async {
-                    if (queryParam.mode in listOf("local", "hybrid", "mix") && queryParam.llKeywords.isNotEmpty()) {
-                        val (nodeDatas, useRelations) =
-                            getNodeData(
-                                queryParam.llKeywords.joinToString(", "),
-                                queryParam,
-                            )
-                        localEntities = nodeDatas
-                        localRelations = useRelations
-                    }
+            val localQuery = queryParam.llKeywords.joinToString(", ").takeIf {
+                it.isNotBlank() && (queryParam.mode != "global" || queryParam.hlKeywords.isEmpty())
+            }
+            val globalQuery = queryParam.hlKeywords.joinToString(", ").takeIf {
+                it.isNotBlank() && (queryParam.mode != "local" || queryParam.llKeywords.isEmpty())
+            }
+            val embeddings = embedSearchTerms(listOfNotNull(query.takeIf { chunksVdb != null }, localQuery, globalQuery))
+            val localSearch = async {
+                localQuery?.let { getNodeData(it, queryParam, embeddings[it]) }
+                    ?: GetNodeDataResult(emptyList(), emptyList())
+            }
+            val globalSearch = async {
+                globalQuery?.let { getEdgeData(it, queryParam, embeddings[it]) }
+                    ?: GetEdgeDataResult(emptyList(), emptyList())
+            }
+            val vectorSearch = async {
+                if (queryParam.mode == "mix" && chunksVdb != null) {
+                    chunksVdb.query(query, queryParam.effectiveChunkTopK(), embeddings[query])
+                } else {
+                    emptyList()
                 }
+            }
 
-            val globalSearch =
-                async {
-                    if (queryParam.mode in listOf("global", "hybrid", "mix") && queryParam.hlKeywords.isNotEmpty()) {
-                        val (edgeDatas, useEntities) =
-                            getEdgeData(
-                                queryParam.hlKeywords.joinToString(", "),
-                                queryParam,
-                            )
-                        globalRelations = edgeDatas
-                        globalEntities = useEntities
-                    }
-                }
-
-            val vectorSearch =
-                async {
-                    if (queryParam.mode == "mix" && chunksVdb != null) {
-                        vectorChunks = chunksVdb.query(query, queryParam.chunkTopK)
-                    }
-                }
-
-            awaitAll(localSearch, globalSearch, vectorSearch)
-
-            val finalEntities = (localEntities + globalEntities).distinctBy { it["entity_name"] }
-            val finalRelations = (localRelations + globalRelations).distinctBy { it["src_id"] to it["tgt_id"] }
-
-            PerformKgSearchResult(finalEntities, finalRelations, vectorChunks)
+            val (localEntities, localRelations) = localSearch.await()
+            val (globalRelations, globalEntities) = globalSearch.await()
+            val finalEntities = interleave(localEntities, globalEntities).distinctBy { it["entity_name"] }
+            val finalRelations = interleave(localRelations, globalRelations).distinctBy { it["src_id"] to it["tgt_id"] }
+            PerformKgSearchResult(finalEntities, finalRelations, vectorSearch.await(), embeddings[query])
         }
+
+    private fun embedSearchTerms(terms: List<String>): Map<String, List<Float>> {
+        val embedding = globalConfig["embedding_func"] as? EmbeddingModel ?: return emptyMap()
+        val distinct = terms.distinct()
+        if (distinct.isEmpty()) return emptyMap()
+        return try {
+            val vectors = embedding.embedAll(distinct.map(TextSegment::from)).content()
+            check(vectors.size == distinct.size) { "Unexpected number of search embeddings" }
+            distinct.zip(vectors.map { it.vector().toList() }).toMap()
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: Exception) {
+            logger.warn { "Could not batch search embeddings (${e.javaClass.simpleName}); using storage embeddings" }
+            emptyMap()
+        }
+    }
 
     private suspend fun getNodeData(
         query: String,
         queryParam: QueryParam,
+        embedding: List<Float>?,
     ): GetNodeDataResult {
         logger.info {
             "Query nodes: $query (top_k:${queryParam.topK}, cosine:${entitiesVdb.cosineBetterThanThreshold})"
         }
-        val results = entitiesVdb.query(query, queryParam.topK)
+        val results = entitiesVdb.query(query, queryParam.topK, embedding)
         if (results.isEmpty()) {
             return GetNodeDataResult(emptyList(), emptyList())
         }
         val nodeIds = results.mapNotNull { it["entity_name"] as? String }
-        val nodesDict = knowledgeGraphInst.getNodesBatch(nodeIds)
-        val degreesDict = knowledgeGraphInst.nodeDegreesBatch(nodeIds)
+        val (nodesDict, degreesDict) = coroutineScope {
+            val records = async { knowledgeGraphInst.getNodesBatch(nodeIds) }
+            val degrees = async { knowledgeGraphInst.nodeDegreesBatch(nodeIds) }
+            records.await() to degrees.await()
+        }
 
         val nodeDatas =
             results.mapNotNull { r ->
@@ -572,7 +531,7 @@ class QueryProcessor(
                         val mutableN = n.toMutableMap()
                         mutableN["entity_name"] = nodeId
                         mutableN["rank"] = degreesDict[nodeId]?.toString() ?: "0"
-                        mutableN["created_at"] = r["created_at"]?.toString() ?: ""
+                        mutableN["created_at"] = r["created_at"]?.toString() ?: n["created_at"].orEmpty()
                         mutableN
                     }
                 } else {
@@ -588,48 +547,34 @@ class QueryProcessor(
     private suspend fun getEdgeData(
         keywords: String,
         queryParam: QueryParam,
+        embedding: List<Float>?,
     ): GetEdgeDataResult {
         logger.info {
             "Query edges: $keywords (top_k:${queryParam.topK}, cosine:${relationshipsVdb.cosineBetterThanThreshold})"
         }
-        val results = relationshipsVdb.query(keywords, queryParam.topK)
+        val results = relationshipsVdb.query(keywords, queryParam.topK, embedding)
         if (results.isEmpty()) {
             return GetEdgeDataResult(emptyList(), emptyList())
         }
 
-        val edgePairs =
-            results.mapNotNull {
-                val srcId = it["src_id"] as? String
-                val tgtId = it["tgt_id"] as? String
-                if (srcId != null && tgtId != null) {
-                    mapOf("src" to srcId, "tgt" to tgtId)
-                } else {
-                    null
-                }
-            }
-        val edgeDataDict = knowledgeGraphInst.getEdgesBatch(edgePairs)
+        val indexedEdges = results.mapNotNull { hit ->
+            val source = hit["src_id"] as? String ?: return@mapNotNull null
+            val target = hit["tgt_id"] as? String ?: return@mapNotNull null
+            val pair = if (source <= target) source to target else target to source
+            pair to hit
+        }.distinctBy { it.first }
+        val pairs = indexedEdges.map { (pair, _) -> mapOf("src" to pair.first, "tgt" to pair.second) }
+        val stored = knowledgeGraphInst.getEdgesBatch(pairs)
 
-        val edgeDatas =
-            results.mapNotNull {
-                val srcId = it["src_id"] as? String
-                val tgtId = it["tgt_id"] as? String
-                if (srcId != null && tgtId != null) {
-                    val pair = if (srcId < tgtId) srcId to tgtId else tgtId to srcId
-                    edgeDataDict[pair]?.let {
-                        val mutableEdgeProps = it.toMutableMap()
-                        if (!mutableEdgeProps.containsKey("weight")) {
-                            logger.warn { "Edge $pair missing 'weight' attribute, using default value 1.0" }
-                            mutableEdgeProps["weight"] = "1.0"
-                        }
-                        mutableEdgeProps["src_id"] = srcId
-                        mutableEdgeProps["tgt_id"] = tgtId
-                        mutableEdgeProps["created_at"] = it["created_at"] ?: ""
-                        mutableEdgeProps
-                    }
-                } else {
-                    null
-                }
-            }
+        val edgeDatas = indexedEdges.mapNotNull { (pair, hit) ->
+            val properties = stored[pair] ?: return@mapNotNull null
+            properties + mapOf(
+                "src_id" to pair.first,
+                "tgt_id" to pair.second,
+                "weight" to (properties["weight"]?.toDoubleOrNull() ?: 1.0),
+                "created_at" to (properties["created_at"] ?: hit["created_at"] ?: ""),
+            )
+        }
 
         val useEntities = findMostRelatedEntitiesFromRelationships(edgeDatas)
         logger.info { "Global query: ${useEntities.size} entities, ${edgeDatas.size} relations" }
@@ -650,8 +595,11 @@ class QueryProcessor(
         }
 
         val edgePairs = allEdges.map { mapOf("src" to it.first, "tgt" to it.second) }
-        val edgeDataDict = knowledgeGraphInst.getEdgesBatch(edgePairs)
-        val edgeDegreesDict = knowledgeGraphInst.edgeDegreesBatch(allEdges.toList())
+        val (edgeDataDict, edgeDegreesDict) = coroutineScope {
+            val records = async { knowledgeGraphInst.getEdgesBatch(edgePairs) }
+            val degrees = async { knowledgeGraphInst.edgeDegreesBatch(allEdges.toList()) }
+            records.await() to degrees.await()
+        }
 
         val allEdgesData = mutableListOf<Map<String, Any>>()
         for (pair in allEdges) {
@@ -659,9 +607,10 @@ class QueryProcessor(
             if (edgeProps != null) {
                 val weight = edgeProps["weight"]?.toDoubleOrNull() ?: 1.0
                 val combined = mutableMapOf<String, Any>()
-                combined["src_tgt"] = pair
-                combined["rank"] = edgeDegreesDict[pair] ?: 0
                 combined.putAll(edgeProps)
+                combined["src_id"] = pair.first
+                combined["tgt_id"] = pair.second
+                combined["rank"] = edgeDegreesDict[pair] ?: 0
                 combined["weight"] = weight
                 allEdgesData.add(combined)
             }
@@ -698,126 +647,37 @@ class QueryProcessor(
         return nodeDatas
     }
 
-    private suspend fun findRelatedTextUnitFromEntities(
-        nodeDatas: List<Map<String, Any>>,
-        chunksVdb: BaseVectorStorage?,
-        chunkTopK: Int,
-        chunkPickMethod: String,
+    private suspend fun selectGraphChunks(
+        records: List<Map<String, Any>>,
+        excluded: Set<String>,
+        limit: Int,
+        method: String,
+        vectors: BaseVectorStorage?,
+        sourceType: String,
+        queryEmbedding: () -> Embedding,
     ): List<Map<String, Any>> {
-        logger.debug { "Finding text chunks from ${nodeDatas.size} entities" }
-        if (nodeDatas.isEmpty()) {
-            return emptyList()
+        if (limit <= 0) return emptyList()
+        val groups = graphChunkGroups(records, excluded)
+        if (groups.isEmpty()) return emptyList()
+        val ranked = if (method == "VECTOR" && vectors != null) {
+            selectBySimilarity(groups, limit, vectors, queryEmbedding)
+        } else {
+            emptyList()
         }
-
-        if (chunkPickMethod == "VECTOR" && chunksVdb != null) {
-            val results = mutableListOf<Map<String, Any>>()
-            for (node in nodeDatas) {
-                val query = buildEntityChunkQuery(node)
-                if (query.isBlank()) continue
-                results.addAll(chunksVdb.query(query, chunkTopK))
-            }
-            return results.distinctBy { it["id"] }.take(chunkTopK)
+        val ids = ranked.ifEmpty { selectByWeight(groups, limit) }
+        return ids.mapNotNull { id ->
+            val chunk = textChunksDb.getById(id) ?: return@mapNotNull null
+            if (chunk["content"] is String) chunk + mapOf("chunk_id" to id, "source_type" to sourceType) else null
         }
-
-        val entitiesWithChunks =
-            nodeDatas.mapNotNull {
-                (it["source_id"] as? String)?.let { sourceId ->
-                    val chunks = sourceId.split(Constants.GRAPH_FIELD_SEP).filter { it.isNotEmpty() }
-                    if (chunks.isNotEmpty()) {
-                        mapOf(
-                            "entity_name" to it["entity_name"],
-                            "chunks" to chunks,
-                            "entity_data" to it,
-                        )
-                    } else {
-                        null
-                    }
-                }
-            }
-
-        if (entitiesWithChunks.isEmpty()) {
-            logger.warn { "No entities with text chunks found" }
-            return emptyList()
-        }
-
-        val allChunkIds =
-            entitiesWithChunks
-                .flatMap { entry ->
-                    (entry["chunks"] as? List<*>)?.mapNotNull { it as? String } ?: emptyList()
-                }.distinct()
-
-        return textChunksDb.getByIds(allChunkIds)
     }
 
-    private suspend fun findRelatedTextUnitFromRelations(
-        edgeDatas: List<Map<String, Any>>,
-        entityChunks: List<Map<String, Any>>,
-        chunksVdb: BaseVectorStorage?,
-        chunkTopK: Int,
-        chunkPickMethod: String,
-    ): List<Map<String, Any>> {
-        logger.debug { "Finding text chunks from ${edgeDatas.size} relations" }
-        if (edgeDatas.isEmpty()) {
-            return emptyList()
-        }
-
-        val entityChunkIds = entityChunks.mapNotNull { it["id"] as? String }.toSet()
-
-        if (chunkPickMethod == "VECTOR" && chunksVdb != null) {
-            val results = mutableListOf<Map<String, Any>>()
-            for (edge in edgeDatas) {
-                val query = buildRelationChunkQuery(edge)
-                if (query.isBlank()) continue
-                results.addAll(chunksVdb.query(query, chunkTopK))
-            }
-            return results
-                .filter { (it["id"] as? String) !in entityChunkIds }
-                .distinctBy { it["id"] }
-                .take(chunkTopK)
-        }
-
-        val relationsWithChunks =
-            edgeDatas.mapNotNull {
-                (it["source_id"] as? String)?.let { sourceId ->
-                    val chunks =
-                        sourceId.split(Constants.GRAPH_FIELD_SEP).filter { it.isNotEmpty() && !entityChunkIds.contains(it) }
-                    if (chunks.isNotEmpty()) {
-                        mapOf(
-                            "relation_key" to (it["src_id"] as String to it["tgt_id"] as String),
-                            "chunks" to chunks,
-                            "relation_data" to it,
-                        )
-                    } else {
-                        null
-                    }
-                }
-            }
-
-        if (relationsWithChunks.isEmpty()) {
-            logger.info { "Find no additional relations-related chunks from ${edgeDatas.size} relations" }
-            return emptyList()
-        }
-
-        val allChunkIds =
-            relationsWithChunks
-                .flatMap { entry ->
-                    (entry["chunks"] as? List<*>)?.mapNotNull { it as? String } ?: emptyList()
-                }.distinct()
-
-        return textChunksDb.getByIds(allChunkIds)
-    }
-
-    private fun buildEntityChunkQuery(node: Map<String, Any>): String {
-        val name = node["entity_name"]?.toString().orEmpty()
-        val desc = (node["content"] ?: node["description"])?.toString().orEmpty()
-        return listOf(name, desc).filter { it.isNotBlank() }.joinToString("\n")
-    }
-
-    private fun buildRelationChunkQuery(edge: Map<String, Any>): String {
-        val src = edge["src_id"]?.toString().orEmpty()
-        val tgt = edge["tgt_id"]?.toString().orEmpty()
-        val keywords = edge["keywords"]?.toString().orEmpty()
-        val desc = edge["description"]?.toString().orEmpty()
-        return listOf(keywords, src, tgt, desc).filter { it.isNotBlank() }.joinToString("\n")
-    }
 }
+
+private fun <T> interleave(vararg sources: List<T>): List<T> =
+    buildList {
+        repeat(sources.maxOf { it.size }) { index ->
+            for (source in sources) {
+                if (index < source.size) add(source[index])
+            }
+        }
+    }

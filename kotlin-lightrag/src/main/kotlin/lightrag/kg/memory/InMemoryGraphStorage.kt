@@ -14,6 +14,7 @@ import kotlinx.serialization.json.jsonObject
 import kotlinx.serialization.json.jsonPrimitive
 import lightrag.core.types.BaseGraphStorage
 import lightrag.core.types.KnowledgeGraph
+import lightrag.utils.writeSnapshot
 import java.io.File
 
 private val logger = KotlinLogging.logger {}
@@ -74,7 +75,7 @@ class InMemoryGraphStorage(
             logger.info {
                 "Loaded graph '$namespace' with ${nodes.size} nodes and ${edges.size} edge buckets from ${file.absolutePath}"
             }
-        }.onFailure { logger.error(it) { "Error loading graph storage from ${file.absolutePath}" } }
+        }.onFailure { logger.error(it) { "Error loading graph storage from ${file.absolutePath}" } }.getOrThrow()
     }
 
     /**
@@ -100,9 +101,9 @@ class InMemoryGraphStorage(
                     ),
                 )
             val content = json.encodeToString(payload)
-            file.writeText(content)
+            file.writeSnapshot(content)
             logger.debug { "Persisted graph '$namespace' with ${nodes.size} nodes to ${file.absolutePath}" }
-        }.onFailure { logger.error(it) { "Error saving graph storage to ${file.absolutePath}" } }
+        }.onFailure { logger.error(it) { "Error saving graph storage to ${file.absolutePath}" } }.getOrThrow()
     }
 
     /**
