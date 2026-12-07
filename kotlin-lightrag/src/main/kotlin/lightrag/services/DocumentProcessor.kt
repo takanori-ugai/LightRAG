@@ -33,7 +33,7 @@ class DocumentProcessor(
     /**
      * Processes all pending documents by chunking them, storing chunks, and updating the graph/vector stores.
      */
-    suspend fun pipelineProcessEnqueueDocuments() {
+    suspend fun pipelineProcessEnqueueDocuments(selectedIds: Set<String>? = null) {
         val pendingDocs = storageManager.docStatusStorage.getDocsByStatus(DocStatus.PENDING)
         if (pendingDocs.isEmpty()) return
 
@@ -43,6 +43,7 @@ class DocumentProcessor(
 
         var persistenceFailure: Exception? = null
         pendingDocs.forEach { (docId, status) ->
+            if (selectedIds != null && docId !in selectedIds) return@forEach
             try {
                 processDocument(docId, status, chunkTokenSize, chunkOverlapTokenSize)
             } catch (e: CancellationException) {

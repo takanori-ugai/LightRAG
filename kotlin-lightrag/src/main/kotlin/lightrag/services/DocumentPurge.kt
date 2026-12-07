@@ -282,6 +282,9 @@ private suspend fun StorageManager.purgeGraph(
                     "entity_type" to "UNKNOWN",
                     "description" to "",
                     "source_id" to "",
+                    "file_path" to "",
+                    "description_fragments" to "[]",
+                    "description_digest" to "",
                     "purge_placeholder" to "true",
                 ),
             )

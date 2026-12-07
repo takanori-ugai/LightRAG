@@ -79,11 +79,22 @@ class IngestionService(
                         reset.associateWith { mapOf("status" to DocStatus.PENDING.value, "error_msg" to "") },
                     )
                     storageManager.docStatusStorage.indexDoneCallback()
-                    documentProcessor.pipelineProcessEnqueueDocuments()
+                    documentProcessor.pipelineProcessEnqueueDocuments(retryable)
                 } catch (failure: CancellationException) {
                     throw failure
                 } catch (failure: Exception) {
-                    throw DocumentRetryException(retryable, failure)
+                    val statuses =
+                        retryable.associateWith { id ->
+                            try {
+                                storageManager.docStatusStorage.getById(id)?.get("status") as? String
+                            } catch (cancelled: CancellationException) {
+                                throw cancelled
+                            } catch (lookupFailure: Exception) {
+                                if (lookupFailure !== failure) failure.addSuppressed(lookupFailure)
+                                null
+                            }
+                        }
+                    throw DocumentRetryException(statuses, failure)
                 }
             }
             retryable
@@ -99,13 +110,9 @@ class IngestionService(
 
         val newDocs = buildNewDocs(uniqueContent, uniqueNewDocIds, trackId)
         if (newDocs.isEmpty()) {
-            val tracks =
-                storageManager.docStatusStorage
-                    .getByIds(uniqueContent.keys.toList())
-                    .mapNotNull { (it["track_id"] as? String)?.takeIf(String::isNotBlank) }
-                    .distinct()
-            return tracks.singleOrNull()
-                ?: throw IllegalArgumentException("No new documents were accepted and no shared existing tracking ID is available")
+            // A duplicate-only batch has no new processing run.
+            val tracks = storageManager.docStatusStorage.getByIds(uniqueContent.keys.toList())
+            return tracks.firstNotNullOfOrNull { (it["track_id"] as? String)?.takeIf(String::isNotBlank) }.orEmpty()
         }
 
         saveNewDocuments(uniqueContent, uniqueNewDocIds, newDocs)
@@ -230,6 +237,6 @@ class IngestionService(
 }
 
 internal class DocumentRetryException(
-    val attemptedIds: Set<String>,
+    val statuses: Map<String, String?>,
     cause: Exception,
-) : IllegalStateException("Some document retries could not be persisted", cause)
+) : IllegalStateException("Document retry failed during scheduling or processing", cause)

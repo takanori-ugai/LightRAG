@@ -114,7 +114,7 @@ class DocumentPurgeTest {
             try {
                 manager.graphStorage.upsertNode(
                     "A",
-                    mapOf("entity_id" to "A", "description" to "manual contribution", "source_id" to "manual_creation"),
+                    mapOf("entity_id" to "A", "description" to "manual contribution", "manual_contribution" to "true"),
                 )
                 val service = IngestionService(manager, config, { it.map(Char::code) }, { it.map(Int::toChar).joinToString("") })
                 service.insert("document")
@@ -271,6 +271,54 @@ class DocumentPurgeTest {
             assertEquals(listOf(firstChunk, secondChunk), manager.relationChunks.getById("A#B")?.get("chunk_ids"))
             assertEquals("second", manager.graphStorage.getEdge("A", "B")?.get("description"))
             assertEquals("1.0", manager.graphStorage.getEdge("A", "B")?.get("weight"))
+        }
+
+    @Test
+    fun `purge clears persisted description metadata on a retained endpoint`() =
+        runBlocking {
+            val model = mockk<ChatModel>()
+            every { model.chat(any<ChatRequest>()) } returns extraction("private evidence")
+            val config = mapOf("llm_model_func" to model, "entity_extract_max_gleaning" to 0)
+            val manager = StorageManager(directory.root.path, TestEmbeddings.mockEmbeddingModel(), globalConfig = config)
+            manager.initialize()
+            val service = IngestionService(manager, config, { it.map(Char::code) }, { it.map(Int::toChar).joinToString("") })
+            service.insert("document", "private.txt")
+            val graph = manager.graphStorage
+            graph.upsertNode("Manual", mapOf("description" to "standalone"))
+            graph.upsertEdge("A", "Manual", mapOf("description" to "manual relation", "manual_contribution" to "true"))
+
+            assertEquals("success", service.deleteByDocId(computeMd5("document"))["status"])
+            val endpoint = assertNotNull(graph.getNode("A"))
+            assertEquals("", endpoint["description"])
+            assertEquals("", endpoint["file_path"])
+            assertEquals("[]", endpoint["description_fragments"])
+            assertEquals("", endpoint["description_digest"])
+            assertTrue(graph.hasEdge("A", "Manual"))
+        }
+
+    @Test
+    fun `retry failure reports documents that completed and keeps the original cause`() =
+        runBlocking {
+            val model = mockk<ChatModel>()
+            every { model.chat(any<ChatRequest>()) } returns extraction("evidence")
+            val embedding = TestEmbeddings.mockEmbeddingModel()
+            val config = mapOf("llm_model_func" to model, "entity_extract_max_gleaning" to 0)
+            val manager = StorageManager(directory.root.path, embedding, globalConfig = config)
+            manager.initialize()
+            val service = IngestionService(manager, config, { it.map(Char::code) }, { it.map(Int::toChar).joinToString("") })
+            service.insert("first document")
+            service.insert("second document")
+            val first = computeMd5("first document")
+            val second = computeMd5("second document")
+            manager.docStatusStorage.upsert(
+                listOf(first, second).associateWith { mapOf("status" to "failed") },
+            )
+            val problem = IllegalStateException("embedding unavailable")
+            every { embedding.embed("second document") } throws problem
+
+            val failure = assertFailsWith<DocumentRetryException> { service.retryFailedDocuments(setOf(first, second)) }
+            assertEquals(problem, failure.cause)
+            assertEquals(mapOf(first to "processed", second to "failed"), failure.statuses)
         }
 
     private fun extraction(description: String): ChatResponse =

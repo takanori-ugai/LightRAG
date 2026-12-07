@@ -98,4 +98,40 @@ class DocumentUploadTest {
                 server.stop(0, 1000)
             }
         }
+
+    @Test
+    fun `delete continues after one document fails and reports all results`() =
+        runBlocking {
+            val rag = mockk<LightRAG>()
+            coEvery { rag.deleteByDocId("first") } returns mapOf("status" to "success", "doc_id" to "first")
+            coEvery { rag.deleteByDocId("broken") } throws IllegalStateException("embedding unavailable")
+            coEvery { rag.deleteByDocId("last") } returns mapOf("status" to "not_found", "doc_id" to "last")
+            val server =
+                embeddedServer(Netty, host = "127.0.0.1", port = 0) {
+                    install(ContentNegotiation) { json() }
+                    configureDocumentRoutes(rag)
+                }.start()
+            try {
+                val port =
+                    server.engine
+                        .resolvedConnectors()
+                        .single()
+                        .port
+                val request =
+                    HttpRequest
+                        .newBuilder(URI.create("http://127.0.0.1:$port/documents/delete_document"))
+                        .header("Content-Type", "application/json")
+                        .method("DELETE", HttpRequest.BodyPublishers.ofString("""{"doc_ids":["first","broken","last"]}"""))
+                        .build()
+                val result = HttpClient.newHttpClient().send(request, HttpResponse.BodyHandlers.ofString())
+                assertEquals(500, result.statusCode(), result.body())
+                val rows =
+                    kotlinx.serialization.json.Json
+                        .decodeFromString<List<Map<String, String>>>(result.body())
+                assertEquals(listOf("first", "broken", "last"), rows.map { it["doc_id"] })
+                assertEquals(listOf("success", "error", "not_found"), rows.map { it["status"] })
+            } finally {
+                server.stop(0, 1000)
+            }
+        }
 }

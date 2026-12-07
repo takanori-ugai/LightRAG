@@ -37,7 +37,7 @@ The server accepts `WORKING_DIR` and `WORKSPACE` for file location and workspace
 | `LIGHTRAG_GRAPH_STORAGE` | `InMemoryGraphStorage`, `Neo4jGraphStorage`, `MongoGraphStorage` |
 | `LIGHTRAG_VECTOR_STORAGE` | `InMemoryVectorStorage`, `Neo4jVectorStorage`, `Neo4jEmbeddingStoreVectorStorage`, `MongoVectorDBStorage` |
 
-Set `MONGO_URI` and `MONGO_DATABASE` for MongoDB. The server keeps the historical default database `lightrag`. Set `MONGO_DATABASE` or `MONGO_DB` explicitly if an existing deployment uses another database name. `MONGODB_WORKSPACE` overrides the MongoDB collection workspace when set. The graph keeps its existing `MONGO_KG_COLLECTION` naming, with the workspace appended. The other stores use the workspace as a prefix.
+Set `MONGO_URI` and `MONGO_DATABASE` for MongoDB. The server keeps the historical default database `lightrag`. Set `MONGO_DATABASE` or `MONGO_DB` explicitly if an existing deployment uses another database name. `MONGODB_WORKSPACE` overrides the MongoDB collection workspace when set. `MONGO_KG_COLLECTION` selects the graph namespace (default `MDB_KG`). Each storage family and workspace now has a distinct collection name.
 
 ```dotenv
 LIGHTRAG_KV_STORAGE=MongoKVStorage
@@ -48,8 +48,17 @@ LIGHTRAG_VECTOR_STORAGE=MongoVectorDBStorage
 
 The vector backend requires MongoDB Vector Search and permission to manage search indexes. It creates a cosine index for each vector collection using the embedding model's dimension. Queries against populated collections require the index to be queryable. Use a fresh workspace or rebuild the vector collections when changing embedding models. Python and Kotlin use different graph layouts and ingestion metadata. Use separate databases or workspaces when running both servers.
 
+#### Migrating legacy Kotlin MongoDB collections
 
-Neo4j stores workspace membership in a dedicated label and keeps entity type as a property. During startup it adds the new label to legacy nodes with one identifiable workspace label, leaving the legacy labels and relationships intact. Stop older graph writers before upgrading. If startup reports ambiguous legacy ownership, inspect the affected node labels and correct them from the original workspace records before restarting. Workspace full-text indexes are created under new, workspace-specific names.
+Stop all writers and back up the database. For each legacy collection, verify the workspace and storage family of its rows, then copy the rows into a new collection named `lightrag.v2.<family>.<workspace>.<namespace>`. Encode the workspace and namespace as unpadded base64url UTF-8. Use the effective workspace, including any `MONGODB_WORKSPACE` override. The default workspace encodes to an empty string.
+
+Use `graph` for the graph namespace, `kv` for document and bookkeeping KV namespaces, `status` for `doc_status`, and `vector` for vector namespaces. For example, the default workspace's `full_docs` becomes `lightrag.v2.kv..ZnVsbF9kb2Nz`. Preserve each document's BSON fields and `_id`. Verify row counts before starting the server, which creates the required status and vector indexes. Keep the legacy collections as a backup.
+
+A populated legacy collection with no destination causes startup to fail with both names. If a legacy name was shared by several workspaces or storage families, copy each verified subset to its own destination. If you verify a destination has no legacy rows, create the destination empty. Use a backup or restore the affected workspace from its source documents if ownership cannot be established.
+
+
+
+Neo4j stores workspace membership in a dedicated label and keeps entity type as a property. During startup it adds the new label to legacy nodes with one identifiable workspace label, leaving the legacy labels and relationships intact. Stop older graph writers before upgrading. If startup reports ambiguous legacy ownership, verify the affected node’s owner from the original workspace records. Migrate the verified owner first when its labels are unambiguous, or correct the labels from those records before restarting. Workspace full-text indexes are created under new, workspace-specific names.
 
 Run the storage integration tests from the repository root with Docker running:
 

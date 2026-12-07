@@ -26,6 +26,7 @@ import org.junit.rules.TemporaryFolder
 import org.testcontainers.mongodb.MongoDBAtlasLocalContainer
 import java.util.UUID
 import kotlin.test.assertEquals
+import kotlin.test.assertFailsWith
 import kotlin.test.assertFalse
 import kotlin.test.assertNotNull
 import kotlin.test.assertNull
@@ -61,6 +62,35 @@ class MongoStorageIntegrationTest {
                 assertNull(reader.getById("a"))
                 assertEquals("success", writer.drop()["status"])
                 assertTrue(reader.isEmpty())
+            }
+        }
+
+    @Test
+    fun `legacy collision requires an explicit migration and a KV drop leaves graph rows intact`() =
+        runBlocking {
+            val graphName = System.getenv("MONGO_KG_COLLECTION") ?: "MDB_KG"
+            val kv = MongoKVStorage("full_docs", graphName, config, embedding)
+            val graph = MongoGraphStorage("chunk_entity_relation_graph", config + ("workspace" to "full_docs"), embedding)
+            MongoClient.create(mongo.connectionString).use { client ->
+                val db = client.getDatabase(database)
+                val legacy = db.getCollection<Document>("${graphName}_full_docs")
+                val node = Document("_id", "legacy-node").append("type", "node").append("id", "saved")
+                val doc = Document("_id", "legacy-doc").append("content", "saved document")
+                legacy.insertMany(listOf(node, doc))
+                assertFailsWith<IllegalStateException> { kv.initialize() }
+                assertFailsWith<IllegalStateException> { graph.initialize() }
+                val graphTarget = mongoCollectionName("full_docs", graphName, "graph")
+                val kvTarget = mongoCollectionName(graphName, "full_docs", "kv")
+                db.getCollection<Document>(graphTarget).insertOne(node)
+                db.getCollection<Document>(kvTarget).insertOne(doc)
+
+                withStores(graph, kv) {
+                    assertTrue(graph.hasNode("saved"))
+                    assertEquals("saved document", kv.getById("legacy-doc")?.get("content"))
+                    kv.drop()
+                    assertTrue(graph.hasNode("saved"))
+                    assertEquals(2L, legacy.countDocuments())
+                }
             }
         }
 
@@ -143,7 +173,7 @@ class MongoStorageIntegrationTest {
                     val collection =
                         client
                             .getDatabase(database)
-                            .getCollection<Document>(System.getenv("MONGO_KG_COLLECTION") ?: "MDB_KG")
+                            .getCollection<Document>(mongoCollectionName("", System.getenv("MONGO_KG_COLLECTION") ?: "MDB_KG", "graph"))
                     collection.insertOne(
                         Document("type", "edge")
                             .append("src_id", "A")
@@ -152,11 +182,20 @@ class MongoStorageIntegrationTest {
                             .append("target_id", "B"),
                     )
                 }
+                assertEquals(1, manager.graphStorage.nodeDegree("A"))
                 val service = IngestionService(manager, settings, { it.map(Char::code) }, { it.map(Int::toChar).joinToString("") })
                 val content = "document evidence"
                 service.insert(content)
                 val id = computeMd5(content)
-                val chunk = computeMd5("$id:0:$content")
+                val chunk = "$id-chunk-000"
+                MongoClient.create(mongo.connectionString).use { client ->
+                    val name = mongoCollectionName("", System.getenv("MONGO_KG_COLLECTION") ?: "MDB_KG", "graph")
+                    client.getDatabase(database).getCollection<Document>(name).insertOne(
+                        Document("type", "edge").append("src_id", "B").append("tgt_id", "A"),
+                    )
+                }
+                assertEquals(1, manager.graphStorage.nodeDegree("A"))
+                assertEquals(2, manager.graphStorage.edgeDegree("A", "B"))
                 assertEquals(chunk, manager.graphStorage.getEdge("A", "B")?.get("source_id"))
                 assertEquals("success", service.deleteByDocId(id)["status"])
                 assertNull(manager.graphStorage.getEdge("A", "B"))
@@ -198,7 +237,7 @@ class MongoStorageIntegrationTest {
             val collection =
                 client
                     .getDatabase(database)
-                    .getCollection<Document>(mongoCollectionName("", "relationships_vdb"))
+                    .getCollection<Document>(mongoCollectionName("", "relationships_vdb", "vector"))
             eventually {
                 val index = collection.listSearchIndexes(Document::class.java).name("lightrag_vector").firstOrNull()
                 check(index?.getString("status") != "FAILED") { "Vector index failed: $index" }

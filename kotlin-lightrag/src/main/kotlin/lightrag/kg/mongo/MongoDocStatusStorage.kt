@@ -18,7 +18,7 @@ class MongoDocStatusStorage(
     workspace: String,
     globalConfig: Map<String, Any?>,
     embeddingFunc: EmbeddingModel,
-) : MongoKVStorage(namespace, workspace, globalConfig, embeddingFunc),
+) : MongoKVStorage(namespace, workspace, globalConfig, embeddingFunc, family = "status"),
     DocStatusStorage {
     override suspend fun initializeIndexes() {
         collection.createIndex(Indexes.ascending("status"))

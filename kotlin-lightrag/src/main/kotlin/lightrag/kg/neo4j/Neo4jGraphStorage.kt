@@ -236,13 +236,10 @@ class Neo4jGraphStorage(
                         """.trimIndent(),
                     ).list()
             val owned =
-                candidates.mapNotNull { row ->
-                    val markers = row["labels"].asList { it.asString() }.filterNot { it == row["type"].asString(null) }
-                    when {
-                        markers == listOf(workspace) -> row["id"].asString()
-                        markers.size == 1 -> null
-                        else -> error("Ambiguous legacy Neo4j workspace ownership for node ${row["id"].asString()}")
-                    }
+                candidates.map { row ->
+                    val id = row["id"].asString()
+                    requireLegacyNeo4jOwnership(workspace, row["labels"].asList { it.asString() }, row["type"].asString(null), id)
+                    id
                 }
             if (owned.isNotEmpty()) {
                 tx
@@ -1375,4 +1372,14 @@ class Neo4jGraphStorage(
         cypherQuery: String,
         params: MutableMap<String, Any>,
     ): List<String> = neoSession.runLogged(cypherQuery, params).list().map { it.get("label").asString() }
+}
+
+internal fun requireLegacyNeo4jOwnership(
+    workspace: String,
+    labels: List<String>,
+    type: String?,
+    id: String,
+) {
+    if (labels == listOf(workspace) || labels.filterNot { it == type } == listOf(workspace)) return
+    error("Ambiguous legacy Neo4j workspace ownership for node $id")
 }

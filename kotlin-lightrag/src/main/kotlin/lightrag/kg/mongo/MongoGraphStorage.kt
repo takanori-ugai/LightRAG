@@ -41,11 +41,10 @@ class MongoGraphStorage(
     private lateinit var nodesCollection: MongoCollection<Document>
     private lateinit var edgesCollection: MongoCollection<Document>
 
-    private val collectionName: String =
-        (System.getenv("MONGO_KG_COLLECTION") ?: "MDB_KG") +
-            (System.getenv("MONGODB_WORKSPACE")?.takeIf { it.isNotBlank() } ?: workspace).let {
-                if (it.isEmpty()) "" else "_$it"
-            }
+    private val graphName = System.getenv("MONGO_KG_COLLECTION") ?: "MDB_KG"
+    private val collectionName = mongoCollectionName(workspace, graphName, "graph")
+    private val legacyCollectionName =
+        effectiveMongoWorkspace(workspace).let { if (it.isEmpty()) graphName else "${graphName}_$it" }
 
     /**
      * Initializes the storage by creating a MongoDB client and getting the database and collections.
@@ -55,15 +54,16 @@ class MongoGraphStorage(
             "Initializing MongoGraphStorage collection $collectionName"
         }
         client = openMongoClient(globalConfig)
-        database = mongoDatabase(client, globalConfig)
-        // We will store both nodes and edges in the same collection
-
-        // Let's assume we use the collection name provided.
-        val col = database.getCollection<Document>(collectionName)
-        nodesCollection = col
-        edgesCollection = col
-
-        // Create indexes if needed?
+        try {
+            database = mongoDatabase(client, globalConfig)
+            database.requireLegacyMigration(collectionName, legacyCollectionName)
+            val collection = database.getCollection<Document>(collectionName)
+            nodesCollection = collection
+            edgesCollection = collection
+        } catch (failure: Throwable) {
+            finalize()
+            throw failure
+        }
     }
 
     /**
@@ -118,7 +118,7 @@ class MongoGraphStorage(
         targetNodeId: String,
     ): Boolean = edgesCollection.countDocuments(edgeFilter(sourceNodeId, targetNodeId)) > 0
 
-    override suspend fun nodeDegree(nodeId: String): Int = edgesCollection.countDocuments(incidentEdges(nodeId)).toInt()
+    override suspend fun nodeDegree(nodeId: String): Int = getNodeEdges(nodeId).size
 
     /**
      * Gets the degree of an edge.

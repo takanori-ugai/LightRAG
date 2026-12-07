@@ -19,6 +19,7 @@ import lightrag.core.Constants
 import lightrag.core.LightRAG
 import lightrag.operate.deleteRelationVectors
 import lightrag.operate.entityVectorId
+import lightrag.operate.hasManualContribution
 import lightrag.operate.realGraphSources
 import lightrag.operate.relationKey
 import lightrag.operate.relationVectorId
@@ -252,6 +253,7 @@ fun Application.configureGraphRoutes(rag: LightRAG) {
                             }
                         baseNode.putAll(request.updatedData)
                         baseNode["entity_id"] = desiredName
+                        baseNode["manual_contribution"] = existing.hasManualContribution().toString()
 
                         if (renaming) {
                             rag.storageManager.redirectEntity(request.entityName, desiredName, baseNode)
@@ -311,6 +313,7 @@ fun Application.configureGraphRoutes(rag: LightRAG) {
 
                         val updated = existing.toMutableMap()
                         updated.putAll(request.updatedData)
+                        updated["manual_contribution"] = existing.hasManualContribution().toString()
                         updated["src_id"] = request.sourceId
                         updated["tgt_id"] = request.targetId
                         updated.setRelationWeight(strict = "weight" in request.updatedData || "source_id" in request.updatedData)
@@ -609,6 +612,7 @@ private suspend fun StorageManager.redirectEntity(
     val retained = if (destination == null) oldIds - (original["source_id"].realGraphSources() - explicit.toSet()).toSet() else oldIds
     val combined = (targetIds + retained + (explicit - original["source_id"].realGraphSources().toSet())).distinct()
     entityChunks.writeSources(target, combined)
+    data["manual_contribution"] = (original.hasManualContribution() || destination.hasManualContribution()).toString()
     data["source_id"] = sourceLimits.visible(combined, relation = false).joinToString(Constants.GRAPH_FIELD_SEP)
     graph.upsertNode(target, data)
 
@@ -637,6 +641,7 @@ private suspend fun StorageManager.redirectEntity(
                     "tgt_id" to other,
                     "source_id" to ids.joinToString(Constants.GRAPH_FIELD_SEP),
                     "weight" to weight.toString(),
+                    "manual_contribution" to (existing.hasManualContribution() || edge.hasManualContribution()).toString(),
                 )
         )
         val vectorId = relationshipsVdb.relationVectorId(target, other)

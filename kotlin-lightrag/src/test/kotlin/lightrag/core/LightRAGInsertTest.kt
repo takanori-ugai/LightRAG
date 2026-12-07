@@ -149,11 +149,41 @@ class LightRAGInsertTest {
                 val id = lightrag.utils.computeMd5(content)
                 rag.insert(content)
                 val statuses = rag.storageManager.docStatusStorage
-                statuses.upsert(mapOf(id to mapOf("status" to DocStatus.PENDING.value)))
                 statuses.indexDoneCallback()
 
+                val unrelated = "Unrelated pending document"
+                val unrelatedId = lightrag.utils.computeMd5(unrelated)
+                rag.insert(unrelated)
+                statuses.upsert(
+                    mapOf(
+                        id to mapOf("status" to DocStatus.PENDING.value),
+                        unrelatedId to mapOf("status" to DocStatus.PENDING.value),
+                    ),
+                )
                 assertEquals(setOf(id), rag.retryFailedDocuments(setOf(id)))
                 assertEquals(setOf(id), statuses.getDocsByStatus(DocStatus.PROCESSED).keys)
+                assertEquals(setOf(unrelatedId), statuses.getDocsByStatus(DocStatus.PENDING).keys)
+            }
+        }
+
+    @Test
+    fun `duplicate batches succeed across tracks and with an untracked legacy row`() =
+        runBlocking {
+            withMockedRag { rag, _ ->
+                val first = "Document from the first batch"
+                val second = "Document from the second batch"
+                val firstTrack = rag.insert(first)
+                val secondTrack = rag.insert(second)
+                kotlin.test.assertTrue(rag.insert(listOf(first, second)) in setOf(firstTrack, secondTrack))
+                val firstId = lightrag.utils.computeMd5(first)
+                rag.storageManager.docStatusStorage.upsert(mapOf(firstId to mapOf("track_id" to "")))
+                assertEquals("", rag.insert(first))
+                assertEquals(
+                    2,
+                    rag.storageManager.docStatusStorage
+                        .getDocsByStatus(DocStatus.PROCESSED)
+                        .size,
+                )
             }
         }
 

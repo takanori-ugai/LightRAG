@@ -132,6 +132,14 @@ paths:
                 type: array
                 items:
                   $ref: '#/components/schemas/DeleteDocResult'
+        '500':
+          description: At least one document deletion failed. The response includes the outcome for every requested ID.
+          content:
+            application/json:
+              schema:
+                type: array
+                items:
+                  $ref: '#/components/schemas/DeleteDocResult'
   /documents/reprocess_failed:
     post:
       summary: Retry selected failed documents
@@ -156,7 +164,7 @@ paths:
                     items:
                       type: string
         '500':
-          description: Persistence failed after retry processing began. Some attempted documents may already have completed.
+          description: Retry scheduling, persistence, or processing failed. Some selected documents may already have completed.
           content:
             application/json:
               schema:
@@ -167,9 +175,28 @@ paths:
                   message:
                     type: string
                   attempted_doc_ids:
+                    description: IDs selected for retry, including IDs that may not have started.
                     type: array
                     items:
                       type: string
+                  completed_doc_ids:
+                    type: array
+                    items:
+                      type: string
+                  failed_doc_ids:
+                    type: array
+                    items:
+                      type: string
+                  pending_doc_ids:
+                    type: array
+                    items:
+                      type: string
+                  document_statuses:
+                    description: Last observed status for each selected ID. Null means the status was unavailable.
+                    type: object
+                    additionalProperties:
+                      type: string
+                      nullable: true
   /documents/drop:
     delete:
       summary: Drop all persisted storage
@@ -555,6 +582,7 @@ components:
           type: string
         track_id:
           type: string
+          description: For a duplicate-only request, an existing track ID if present, or an empty string for untracked legacy documents.
       required:
         - status
         - message
@@ -573,7 +601,7 @@ components:
       properties:
         status:
           type: string
-          enum: [success, not_found, conflict]
+          enum: [success, not_found, conflict, error]
         doc_id:
           type: string
         message:

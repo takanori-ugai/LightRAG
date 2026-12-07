@@ -24,7 +24,7 @@ class MongoVectorDBStorage(
 ) : BaseVectorStorage {
     override val metaFields: Set<String> = emptySet()
     private var client: MongoClient? = null
-    private val collectionName = mongoCollectionName(workspace, namespace)
+    private val collectionName = mongoCollectionName(workspace, namespace, "vector")
     private lateinit var collection: MongoCollection<Document>
     private var dimension = 0
 
@@ -35,6 +35,7 @@ class MongoVectorDBStorage(
             dimension = withContext(Dispatchers.IO) { embeddingFunc.dimension() }
             require(dimension > 0) { "Embedding dimension must be positive" }
             val database = mongoDatabase(connection, globalConfig)
+            database.requireLegacyMigration(collectionName, legacyMongoCollectionName(workspace, namespace))
             collection = database.getCollection<Document>(collectionName)
             try {
                 database.createCollection(collectionName)

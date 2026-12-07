@@ -18,9 +18,10 @@ open class MongoKVStorage(
     override val workspace: String,
     override val globalConfig: Map<String, Any?>,
     override val embeddingFunc: EmbeddingModel,
+    family: String = "kv",
 ) : BaseKVStorage {
     private var client: MongoClient? = null
-    protected val collectionName = mongoCollectionName(workspace, namespace)
+    protected val collectionName = mongoCollectionName(workspace, namespace, family)
     protected lateinit var collection: MongoCollection<Document>
         private set
 
@@ -29,6 +30,7 @@ open class MongoKVStorage(
         client = connection
         try {
             val database = mongoDatabase(connection, globalConfig)
+            database.requireLegacyMigration(collectionName, legacyMongoCollectionName(workspace, namespace))
             collection = database.getCollection<Document>(collectionName)
             database.runCommand(Document("ping", 1))
             initializeIndexes()
@@ -74,12 +76,44 @@ open class MongoKVStorage(
     override suspend fun drop(): Map<String, String> = collection.clearRows()
 }
 
+internal fun effectiveMongoWorkspace(workspace: String): String =
+    System.getenv("MONGODB_WORKSPACE")?.takeIf { it.isNotBlank() } ?: workspace
+
 internal fun mongoCollectionName(
     workspace: String,
     namespace: String,
+    family: String = "kv",
+): String = scopedMongoCollectionName(effectiveMongoWorkspace(workspace), namespace, family)
+
+internal fun scopedMongoCollectionName(
+    workspace: String,
+    namespace: String,
+    family: String,
 ): String {
-    val effectiveWorkspace = System.getenv("MONGODB_WORKSPACE")?.takeIf { it.isNotBlank() } ?: workspace
-    return if (effectiveWorkspace.isEmpty()) namespace else "${effectiveWorkspace}_$namespace"
+    val encoder =
+        java.util.Base64
+            .getUrlEncoder()
+            .withoutPadding()
+    val scope = encoder.encodeToString(workspace.toByteArray(Charsets.UTF_8))
+    val name = encoder.encodeToString(namespace.toByteArray(Charsets.UTF_8))
+    return "lightrag.v2.$family.$scope.$name"
+}
+
+internal fun legacyMongoCollectionName(
+    workspace: String,
+    namespace: String,
+): String = effectiveMongoWorkspace(workspace).let { if (it.isEmpty()) namespace else "${it}_$namespace" }
+
+internal suspend fun com.mongodb.kotlin.client.coroutine.MongoDatabase.requireLegacyMigration(
+    current: String,
+    legacy: String,
+) {
+    if (getCollection<Document>(legacy).find().projection(Projections.include("_id")).firstOrNull() == null) return
+    // Never guess which workspace owns an ambiguous legacy collection. An
+    // operator must copy verified rows before the new backend enables writes.
+    check(listCollectionNames().firstOrNull { it == current } != null) {
+        "MongoDB legacy storage $legacy requires migration to $current. See kotlin-lightrag/README.md."
+    }
 }
 
 internal fun openMongoClient(config: Map<String, Any?>): MongoClient =
@@ -88,7 +122,7 @@ internal fun openMongoClient(config: Map<String, Any?>): MongoClient =
 internal fun mongoDatabase(
     client: MongoClient,
     config: Map<String, Any?>,
-) = client.getDatabase(config["mongo_database"] as? String ?: System.getenv("MONGO_DATABASE") ?: "LightRAG")
+) = client.getDatabase(config["mongo_database"] as? String ?: System.getenv("MONGO_DATABASE") ?: System.getenv("MONGO_DB") ?: "lightrag")
 
 internal fun Document.toStorageMap(): Map<String, Any> =
     entries.mapNotNull { (key, value) -> value?.let { key to it } }.toMap() + ("id" to getString("_id"))

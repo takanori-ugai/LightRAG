@@ -15,6 +15,7 @@ import io.ktor.server.routing.post
 import io.ktor.server.routing.route
 import io.ktor.server.routing.routing
 import io.ktor.utils.io.readBuffer
+import kotlinx.coroutines.CancellationException
 import kotlinx.io.readByteArray
 import kotlinx.serialization.SerialName
 import kotlinx.serialization.Serializable
@@ -172,10 +173,18 @@ fun Application.configureDocumentRoutes(
                 try {
                     call.respond(mapOf("retried_doc_ids" to rag.retryFailedDocuments(request.docIds.toSet())))
                 } catch (failure: lightrag.services.DocumentRetryException) {
-                    logger.error(failure) { "Document retry persistence failed" }
+                    logger.error(failure) { "Document retry failed" }
                     call.respond(
                         HttpStatusCode.InternalServerError,
-                        mapOf("status" to "error", "message" to failure.message, "attempted_doc_ids" to failure.attemptedIds),
+                        RetryFailureResponse(
+                            status = "error",
+                            message = checkNotNull(failure.message),
+                            attemptedDocIds = failure.statuses.keys,
+                            completedDocIds = failure.statuses.filterValues { it == "processed" }.keys,
+                            failedDocIds = failure.statuses.filterValues { it == "failed" }.keys,
+                            pendingDocIds = failure.statuses.filterValues { it == "pending" }.keys,
+                            documentStatuses = failure.statuses,
+                        ),
                     )
                 }
             }
@@ -186,9 +195,20 @@ fun Application.configureDocumentRoutes(
 
             delete("/delete_document") {
                 val request = call.receive<DeleteDocRequest>()
-                val result = request.docIds.map { rag.deleteByDocId(it) }
+                val result =
+                    request.docIds.map { id ->
+                        try {
+                            rag.deleteByDocId(id)
+                        } catch (cancelled: CancellationException) {
+                            throw cancelled
+                        } catch (failure: Exception) {
+                            logger.error(failure) { "Deletion failed for document $id" }
+                            mapOf("status" to "error", "doc_id" to id, "message" to "Document deletion failed")
+                        }
+                    }
                 val code =
                     when {
+                        result.any { it["status"] == "error" } -> HttpStatusCode.InternalServerError
                         result.any { it["status"] == "conflict" } -> HttpStatusCode.Conflict
                         result.isNotEmpty() && result.all { it["status"] == "not_found" } -> HttpStatusCode.NotFound
                         else -> HttpStatusCode.OK
@@ -207,3 +227,14 @@ fun Application.configureDocumentRoutes(
 private val logger = KotlinLogging.logger {}
 
 private class UploadTooLargeException : RuntimeException()
+
+@Serializable
+private data class RetryFailureResponse(
+    val status: String,
+    val message: String,
+    @SerialName("attempted_doc_ids") val attemptedDocIds: Set<String>,
+    @SerialName("completed_doc_ids") val completedDocIds: Set<String>,
+    @SerialName("failed_doc_ids") val failedDocIds: Set<String>,
+    @SerialName("pending_doc_ids") val pendingDocIds: Set<String>,
+    @SerialName("document_statuses") val documentStatuses: Map<String, String?>,
+)
