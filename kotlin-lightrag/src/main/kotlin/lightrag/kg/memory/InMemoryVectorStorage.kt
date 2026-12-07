@@ -19,6 +19,7 @@ import kotlinx.serialization.json.doubleOrNull
 import kotlinx.serialization.json.jsonPrimitive
 import kotlinx.serialization.json.longOrNull
 import lightrag.core.types.BaseVectorStorage
+import lightrag.utils.writeSnapshot
 import java.io.File
 import java.io.IOException
 
@@ -86,8 +87,10 @@ private class InMemoryVectorStorageDelegate(
             }
         } catch (e: IOException) {
             logger.error(e) { "I/O error loading vector storage from ${file.absolutePath}" }
+            throw e
         } catch (e: SerializationException) {
             logger.error(e) { "Serialization error loading vector storage from ${file.absolutePath}" }
+            throw e
         }
     }
 
@@ -109,23 +112,22 @@ private class InMemoryVectorStorageDelegate(
                     },
                 )
             val content = json.encodeToString(jsonObject)
-            file.writeText(content)
+            file.writeSnapshot(content)
             logger.debug { "[$namespace/$workspace] Persisted ${vectors.size} vectors to ${file.absolutePath}" }
         } catch (e: IOException) {
             logger.error(e) { "I/O error saving vector storage to ${file.absolutePath}" }
+            throw e
         } catch (e: SerializationException) {
             logger.error(e) { "Serialization error saving vector storage to ${file.absolutePath}" }
+            throw e
         }
     }
 
     override suspend fun drop(): Map<String, String> {
+        java.nio.file.Files
+            .deleteIfExists(file.toPath())
         vectors.clear()
         metadata.clear()
-        if (file.exists()) {
-            runCatching { file.delete() }.onFailure {
-                logger.warn(it) { "Failed to delete vector store file ${file.absolutePath}" }
-            }
-        }
         return mapOf("status" to "success", "message" to "data dropped and file removed at ${file.absolutePath}")
     }
 
@@ -200,9 +202,19 @@ private class InMemoryVectorStorageDelegate(
             val content = meta["content"] as? String
             val vector =
                 when {
-                    content != null -> embedText(embeddingFunc, content, logger)
-                    meta["vector"] != null -> (meta["vector"] as? List<*>)?.mapNotNull { (it as? Number)?.toFloat() } ?: emptyList()
-                    else -> emptyList()
+                    content != null -> {
+                        embeddingFunc.embed(content).content().vector().toList().also {
+                            check(it.isNotEmpty()) { "Embedding was empty for '$id' in '$namespace'" }
+                        }
+                    }
+
+                    meta["vector"] != null -> {
+                        (meta["vector"] as? List<*>)?.mapNotNull { (it as? Number)?.toFloat() } ?: emptyList()
+                    }
+
+                    else -> {
+                        emptyList()
+                    }
                 }
 
             if (vector.isNotEmpty()) {

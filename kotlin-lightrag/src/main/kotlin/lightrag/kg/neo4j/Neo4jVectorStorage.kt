@@ -135,10 +135,7 @@ class Neo4jVectorStorage(
         val username = System.getenv("NEO4J_USERNAME") ?: cfg?.username
         val password = System.getenv("NEO4J_PASSWORD") ?: cfg?.password
 
-        if (uri == null) {
-            logger.error { "Neo4jVectorStorage[$namespace] NEO4J_URI not configured" }
-            return
-        }
+        check(!uri.isNullOrBlank()) { "Neo4jVectorStorage[$namespace] NEO4J_URI not configured" }
 
         val auth =
             if (username != null && password != null) {
@@ -334,21 +331,38 @@ class Neo4jVectorStorage(
      * @param data The data to upsert.
      */
     override suspend fun upsert(data: Map<String, Map<String, Any>>) {
-        data.forEach { (id, metaMap) ->
-            val meta = mapToMetadata(metaMap)
-            metadata[id] = meta
-            val vec =
-                when {
-                    meta.vector != null -> meta.vector
-                    meta.content != null -> embed(meta.content)
-                    else -> emptyList()
+        val prepared =
+            data.mapNotNull { (id, metaMap) ->
+                val meta = mapToMetadata(metaMap)
+                val vec =
+                    when {
+                        meta.vector != null -> {
+                            meta.vector
+                        }
+
+                        meta.content != null -> {
+                            embeddingFunc
+                                .embed(meta.content)
+                                .content()
+                                .vector()
+                                .toList()
+                        }
+
+                        else -> {
+                            emptyList()
+                        }
+                    }
+                check(meta.content == null || vec.isNotEmpty()) { "Embedding was empty for '$id' in '$namespace'" }
+                if (vec.isEmpty()) {
+                    logger.warn { "[$namespace/$workspace] No vector for id=$id; skipping persist" }
+                    return@mapNotNull null
                 }
-            if (vec.isEmpty()) {
-                logger.warn { "[$namespace/$workspace] No vector for id=$id; skipping persist" }
-                return@forEach
+                Triple(id, meta, vec)
             }
-            vectors[id] = vec
+        for ((id, meta, vec) in prepared) {
             persistNode(id, vec, meta.raw)
+            vectors[id] = vec
+            metadata[id] = meta
         }
     }
 

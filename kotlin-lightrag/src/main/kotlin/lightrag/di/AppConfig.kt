@@ -24,6 +24,10 @@ data class AppConfig(
     val textChunksStorageOverride: BaseKVStorage? = null,
     val fullEntitiesStorageOverride: BaseKVStorage? = null,
     val fullRelationsStorageOverride: BaseKVStorage? = null,
+    val workspace: String = "",
+    val kvStorageName: String = "JsonKVStorage",
+    val docStatusStorageName: String = "JsonDocStatusStorage",
+    val enableLlmCache: Boolean = false,
 )
 
 data class LightRagConfig(
@@ -58,6 +62,10 @@ data class StorageConfig(
     val workingDir: String,
     val graphStorageName: String,
     val vectorStorageName: String,
+    val workspace: String = "",
+    val kvStorageName: String = "JsonKVStorage",
+    val docStatusStorageName: String = "JsonDocStatusStorage",
+    val enableLlmCache: Boolean = false,
 )
 
 data class AddonConfigConfig(

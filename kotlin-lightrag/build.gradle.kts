@@ -4,6 +4,7 @@ import java.io.File
 plugins {
     kotlin("jvm") version "2.4.21"
     application
+    jacoco
     id("com.gradleup.shadow") version "9.6.1"
     kotlin("plugin.serialization") version "2.4.21"
     id("org.jlleitschuh.gradle.ktlint") version "14.2.0"
@@ -43,6 +44,7 @@ repositories {
 }
 
 dependencies {
+    implementation("org.apache.pdfbox:pdfbox:3.0.8")
     implementation(platform("io.ktor:ktor-bom:$ktorVersion"))
     implementation("io.ktor:ktor-server-core")
     implementation("io.ktor:ktor-server-netty")
@@ -83,6 +85,9 @@ dependencies {
 
     testImplementation("org.jetbrains.kotlin:kotlin-test-junit:2.4.21")
     testImplementation("io.mockk:mockk:1.14.12")
+    testImplementation(platform("org.testcontainers:testcontainers-bom:2.0.5"))
+    testImplementation("org.testcontainers:testcontainers-mongodb")
+    testImplementation("org.testcontainers:testcontainers-neo4j")
 }
 
 tasks {
@@ -92,6 +97,43 @@ tasks {
             events("passed", "skipped", "failed", "standardOut", "standardError")
             showStandardStreams = true
         }
+    }
+
+    test {
+        exclude("**/MongoStorageIntegrationTest.class", "**/Neo4jStorageIntegrationTest.class")
+    }
+
+    jacocoTestReport {
+        dependsOn(test)
+        reports {
+            xml.required.set(true)
+        }
+    }
+
+    register<Test>("mongoIntegrationTest") {
+        group = "verification"
+        description = "Runs MongoDB storage tests against Atlas Local via Testcontainers."
+        testClassesDirs =
+            sourceSets.test
+                .get()
+                .output.classesDirs
+        classpath = sourceSets.test.get().runtimeClasspath
+        include("**/MongoStorageIntegrationTest.class")
+        environment("MONGODB_WORKSPACE", "")
+        shouldRunAfter(test)
+    }
+
+    register<Test>("neo4jIntegrationTest") {
+        group = "verification"
+        description = "Runs Neo4j storage tests via Testcontainers."
+        testClassesDirs =
+            sourceSets.test
+                .get()
+                .output.classesDirs
+        classpath = sourceSets.test.get().runtimeClasspath
+        include("**/Neo4jStorageIntegrationTest.class")
+        setEnvironment(environment.filterKeys { !it.startsWith("NEO4J_") })
+        shouldRunAfter(test)
     }
 
     val execute by registering(JavaExec::class) {

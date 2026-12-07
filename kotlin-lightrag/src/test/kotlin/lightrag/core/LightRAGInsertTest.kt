@@ -46,7 +46,7 @@ class LightRAGInsertTest {
                 val graph = rag.storageManager.chunkEntityRelationGraph
                 val node = graph.getNode("Apple")
                 assertNotNull(node, "Node 'Apple' should exist in graph")
-                assertEquals("Organization", node["entity_type"])
+                assertEquals("organization", node["entity_type"])
 
                 val edge = graph.getEdge("Apple", "iPhone")
                 assertNotNull(edge, "Edge between 'Apple' and 'iPhone' should exist")
@@ -97,14 +97,14 @@ class LightRAGInsertTest {
                 val content = "This is a test document."
 
                 // First Insert
-                rag.insert(content)
+                val trackId = rag.insert(content)
 
                 var processedDocs: Map<String, DocProcessingStatus> =
                     rag.storageManager.docStatusStorage.getDocsByStatus(DocStatus.PROCESSED)
                 assertEquals(1, processedDocs.size)
 
                 // Second Insert (Same content)
-                rag.insert(content)
+                assertEquals(trackId, rag.insert(content))
 
                 processedDocs = rag.storageManager.docStatusStorage.getDocsByStatus(DocStatus.PROCESSED)
                 assertEquals(1, processedDocs.size, "Should still be 1 document after duplicate insertion")
@@ -120,6 +120,78 @@ class LightRAGInsertTest {
             }
         }
     }
+
+    @Test
+    fun `only explicitly selected failed documents can be retried`() =
+        runBlocking {
+            withMockedRag { rag, _ ->
+                val failedContent = "A document to retry"
+                val failedId = lightrag.utils.computeMd5(failedContent)
+                val processedContent = "A document that already completed"
+                val processedId = lightrag.utils.computeMd5(processedContent)
+                rag.insert(listOf(failedContent, processedContent))
+                val statuses = rag.storageManager.docStatusStorage
+                statuses.upsert(mapOf(failedId to mapOf("status" to DocStatus.FAILED.value)))
+                statuses.indexDoneCallback()
+
+                rag.insert(failedContent)
+                assertEquals(setOf(failedId), statuses.getDocsByStatus(DocStatus.FAILED).keys)
+                assertEquals(setOf(failedId), rag.retryFailedDocuments(setOf(processedId, failedId)))
+                assertEquals(setOf(failedId, processedId), statuses.getDocsByStatus(DocStatus.PROCESSED).keys)
+            }
+        }
+
+    @Test
+    fun `explicit retry resumes a pending document left by a prior retry`() =
+        runBlocking {
+            withMockedRag { rag, _ ->
+                val content = "Previously reset document"
+                val id = lightrag.utils.computeMd5(content)
+                rag.insert(content)
+                val statuses = rag.storageManager.docStatusStorage
+                statuses.indexDoneCallback()
+
+                val unrelated = "Unrelated pending document"
+                val unrelatedId = lightrag.utils.computeMd5(unrelated)
+                rag.insert(unrelated)
+                statuses.upsert(
+                    mapOf(
+                        id to mapOf("status" to DocStatus.PENDING.value),
+                        unrelatedId to mapOf("status" to DocStatus.PENDING.value),
+                    ),
+                )
+                assertEquals(setOf(id), rag.retryFailedDocuments(setOf(id)))
+                assertEquals(setOf(id), statuses.getDocsByStatus(DocStatus.PROCESSED).keys)
+                assertEquals(setOf(unrelatedId), statuses.getDocsByStatus(DocStatus.PENDING).keys)
+            }
+        }
+
+    @Test
+    fun `duplicate batches succeed across tracks and with an untracked legacy row`() =
+        runBlocking {
+            withMockedRag { rag, _ ->
+                val first = "Document from the first batch"
+                val second = "Document from the second batch"
+                val firstTrack = rag.insert(first)
+                val secondTrack = rag.insert(second)
+                kotlin.test.assertTrue(rag.insert(listOf(first, second)) in setOf(firstTrack, secondTrack))
+                val firstId = lightrag.utils.computeMd5(first)
+                val secondId = lightrag.utils.computeMd5(second)
+                val statuses = rag.storageManager.docStatusStorage
+                kotlin.test.assertTrue(firstTrack.isNotBlank())
+                kotlin.test.assertTrue(secondTrack.isNotBlank())
+                assertEquals(firstTrack, statuses.getById(firstId)?.get("track_id"))
+                assertEquals(secondTrack, statuses.getById(secondId)?.get("track_id"))
+                statuses.upsert(mapOf(firstId to mapOf("track_id" to "")))
+                assertEquals("", rag.insert(first))
+                assertEquals(
+                    2,
+                    rag.storageManager.docStatusStorage
+                        .getDocsByStatus(DocStatus.PROCESSED)
+                        .size,
+                )
+            }
+        }
 
     private suspend fun withMockedRag(block: suspend (LightRAG, File) -> Unit) {
         val tempDir = File("build/tmp/test_rag_storage_mockk_${System.currentTimeMillis()}").apply { mkdirs() }

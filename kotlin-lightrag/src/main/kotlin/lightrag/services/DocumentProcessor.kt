@@ -1,9 +1,13 @@
 package lightrag.services
 
 import io.github.oshai.kotlinlogging.KotlinLogging
+import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.NonCancellable
+import kotlinx.coroutines.withContext
 import lightrag.core.types.DocProcessingStatus
 import lightrag.core.types.DocStatus
 import lightrag.operate.ChunkingResult
+import lightrag.operate.GraphMergeText
 import lightrag.operate.chunkingByTokenSize
 import lightrag.operate.extractEntities
 import lightrag.operate.mergeNodesAndEdges
@@ -29,7 +33,7 @@ class DocumentProcessor(
     /**
      * Processes all pending documents by chunking them, storing chunks, and updating the graph/vector stores.
      */
-    suspend fun pipelineProcessEnqueueDocuments() {
+    suspend fun pipelineProcessEnqueueDocuments(selectedIds: Set<String>? = null) {
         val pendingDocs = storageManager.docStatusStorage.getDocsByStatus(DocStatus.PENDING)
         if (pendingDocs.isEmpty()) return
 
@@ -37,9 +41,23 @@ class DocumentProcessor(
         val chunkOverlapTokenSize =
             globalConfig["chunk_overlap_token_size"] as? Int ?: DEFAULT_CHUNK_OVERLAP_TOKEN_SIZE
 
+        var persistenceFailure: Exception? = null
         pendingDocs.forEach { (docId, status) ->
-            processDocument(docId, status, chunkTokenSize, chunkOverlapTokenSize)
+            if (selectedIds != null && docId !in selectedIds) return@forEach
+            try {
+                processDocument(docId, status, chunkTokenSize, chunkOverlapTokenSize)
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: Exception) {
+                val first = persistenceFailure
+                if (first == null) {
+                    persistenceFailure = e
+                } else if (first !== e) {
+                    first.addSuppressed(e)
+                }
+            }
         }
+        persistenceFailure?.let { throw it }
     }
 
     private suspend fun processDocument(
@@ -48,23 +66,79 @@ class DocumentProcessor(
         chunkTokenSize: Int,
         chunkOverlapTokenSize: Int,
     ) {
+        var extracting = false
+        var processing = false
         try {
+            val doc = storageManager.fullDocs.getById(docId)
+            if (doc?.manifest()?.graphPurged == true) return
+            processing = true
             storageManager.docStatusStorage.upsert(mapOf(docId to mapOf("status" to DocStatus.PROCESSING.value)))
-            val content = fetchContentOrFail(docId) ?: return
+            storageManager.docStatusStorage.indexDoneCallback()
+            val content = fetchContentOrFail(docId, doc) ?: return
             val chunks = chunkDocument(content, chunkTokenSize, chunkOverlapTokenSize)
-            val chunksData = buildChunksData(chunks, docId, status.filePath)
+            checkNotNull(doc)
+            // Reuse the write-ahead contribution records on retry. Re-extraction could
+            // omit an object from an earlier partial graph write.
+            val previous = doc.manifest() ?: DocumentManifest(emptyList())
+            val chunksData = buildChunksData(chunks, docId, status.filePath, previous.positionalChunkIds)
+            val hashes = if (previous.positionalChunkIds) chunkHashes(chunksData) else emptyList()
+            val manifest =
+                if (previous.chunks.isEmpty() && !previous.extractionComplete) {
+                    previous.copy(chunks = chunksData.keys.toList(), chunkHashes = hashes)
+                } else {
+                    previous
+                }
+            validateChunkLayout(docId, manifest, chunksData)
+            storageManager.writeManifest(docId, doc, manifest)
             persistChunks(chunksData, status)
-            mergeExtractedEntities(chunksData)
+            storageManager.textChunks.indexDoneCallback()
+            val extracted =
+                if (manifest.extractionComplete || manifest.nodes.isNotEmpty() || manifest.edges.isNotEmpty()) {
+                    manifest
+                } else {
+                    extracting = true
+                    val (nodes, edges) = extractEntities(chunksData, globalConfig, tokenizer)
+                    extracting = false
+                    manifest.copy(nodes = nodes, edges = edges, extractionComplete = true).also {
+                        storageManager.writeManifest(docId, doc, it)
+                    }
+                }
+            storageManager.writeRecoveryAnchors(docId, extracted)
+            if (extracted.graphMutationStarted != true) {
+                storageManager.writeManifest(docId, doc, extracted.copy(graphMutationStarted = true))
+            }
+            mergeExtractedEntities(extracted)
+            storageManager.persist()
             storageManager.docStatusStorage.upsert(mapOf(docId to mapOf("status" to DocStatus.PROCESSED.value)))
-        } catch (e: IllegalStateException) {
-            handleProcessingError(docId, e)
-        } catch (e: IllegalArgumentException) {
-            handleProcessingError(docId, e)
+            storageManager.docStatusStorage.indexDoneCallback()
+        } catch (e: CancellationException) {
+            if (processing) {
+                withContext(NonCancellable) {
+                    runCatching {
+                        if (storageManager.docStatusStorage.getById(docId)?.get("status") == DocStatus.PROCESSING.value) {
+                            handleProcessingError(docId, e)
+                        }
+                    }.exceptionOrNull()?.takeIf { it !== e }?.let(e::addSuppressed)
+                }
+            }
+            throw e
+        } catch (e: Exception) {
+            try {
+                handleProcessingError(docId, e)
+            } catch (checkpoint: CancellationException) {
+                throw checkpoint
+            } catch (checkpoint: Exception) {
+                if (checkpoint !== e) e.addSuppressed(checkpoint)
+                throw e
+            }
+            if (!extracting) throw e
         }
     }
 
-    private suspend fun fetchContentOrFail(docId: String): String? {
-        val docData = storageManager.fullDocs.getById(docId)
+    private suspend fun fetchContentOrFail(
+        docId: String,
+        docData: Map<String, Any>?,
+    ): String? {
         val content = docData?.get("content") as? String
         if (content != null) return content
 
@@ -101,10 +175,16 @@ class DocumentProcessor(
         chunks: List<ChunkingResult>,
         docId: String,
         filePath: String,
+        positionalIds: Boolean,
     ): MutableMap<String, Map<String, Any>> {
         val chunksData = mutableMapOf<String, Map<String, Any>>()
         chunks.forEach { chunk ->
-            val chunkId = computeMd5(chunk.content)
+            val chunkId =
+                if (positionalIds) {
+                    "$docId-chunk-${chunk.chunkOrderIndex.toString().padStart(3, '0')}"
+                } else {
+                    computeMd5("$docId:${chunk.chunkOrderIndex}:${chunk.content}")
+                }
             chunksData[chunkId] =
                 mapOf(
                     "content" to chunk.content,
@@ -133,17 +213,47 @@ class DocumentProcessor(
         storageManager.chunksVdb.upsert(chunksVdbData)
     }
 
-    private suspend fun mergeExtractedEntities(chunksData: Map<String, Map<String, Any>>) {
-        val (nodes, edges) = extractEntities(chunksData, globalConfig)
+    internal fun validateRecoveryLayout(
+        docId: String,
+        doc: Map<String, Any>,
+    ) {
+        val content = checkNotNull(doc["content"] as? String) { "Document content is missing for $docId" }
+        val manifest = doc.manifest() ?: return
+        if (manifest.chunks.isEmpty()) return
+        val chunks =
+            chunkDocument(
+                content,
+                globalConfig["chunk_token_size"] as? Int ?: DEFAULT_CHUNK_TOKEN_SIZE,
+                globalConfig["chunk_overlap_token_size"] as? Int ?: DEFAULT_CHUNK_OVERLAP_TOKEN_SIZE,
+            )
+        validateChunkLayout(docId, manifest, buildChunksData(chunks, docId, "", manifest.positionalChunkIds))
+    }
 
+    private fun validateChunkLayout(
+        docId: String,
+        manifest: DocumentManifest,
+        chunks: Map<String, Map<String, Any>>,
+    ) {
+        val hashesMatch = !manifest.positionalChunkIds || manifest.chunkHashes == chunkHashes(chunks)
+        check(manifest.chunks == chunks.keys.toList() && hashesMatch) { "Chunk configuration changed for $docId" }
+    }
+
+    private fun chunkHashes(chunks: Map<String, Map<String, Any>>): List<String> =
+        chunks.values.map { computeMd5(it.getValue("content") as String) }
+
+    private suspend fun mergeExtractedEntities(manifest: DocumentManifest) {
+        val mergeText = GraphMergeText(globalConfig, tokenizer)
         mergeNodesAndEdges(
-            nodes = nodes,
-            edges = edges,
+            nodes = manifest.nodes,
+            edges = manifest.edges,
             knowledgeGraphInst = storageManager.chunkEntityRelationGraph,
             entitiesVdb = storageManager.entitiesVdb,
             relationshipsVdb = storageManager.relationshipsVdb,
-            fullEntities = storageManager.fullEntities,
-            fullRelations = storageManager.fullRelations,
+            entityChunks = storageManager.entityChunks,
+            relationChunks = storageManager.relationChunks,
+            sourceLimits = storageManager.sourceLimits,
+            describe = mergeText::describe,
+            embeddingContent = mergeText::forEmbedding,
         )
     }
 
@@ -151,7 +261,7 @@ class DocumentProcessor(
         docId: String,
         e: Exception,
     ) {
-        e.printStackTrace()
+        logger.error(e) { "Document processing failed for $docId" }
         storageManager.docStatusStorage.upsert(
             mapOf(
                 docId to
@@ -161,5 +271,6 @@ class DocumentProcessor(
                     ),
             ),
         )
+        storageManager.docStatusStorage.indexDoneCallback()
     }
 }

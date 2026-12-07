@@ -1,7 +1,10 @@
 package lightrag.services
 
 import io.github.oshai.kotlinlogging.KotlinLogging
+import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.sync.withLock
 import lightrag.core.types.DocStatus
+import lightrag.operate.GraphMergeText
 import lightrag.utils.generateTrackId
 import java.time.Instant
 
@@ -51,12 +54,51 @@ class IngestionService(
     suspend fun insert(
         input: List<String>,
         fileSources: List<String>? = null,
-    ): String {
-        val trackId = generateTrackId("insert")
-        pipelineEnqueueDocuments(input, trackId, fileSources)
-        documentProcessor.pipelineProcessEnqueueDocuments()
-        return trackId
-    }
+    ): String =
+        storageManager.documentWriteLock.withLock {
+            val trackId = generateTrackId("insert")
+            val recordedTrack = pipelineEnqueueDocuments(input, trackId, fileSources)
+            documentProcessor.pipelineProcessEnqueueDocuments()
+            recordedTrack
+        }
+
+    /** Grants one retry to each selected failed document. */
+    suspend fun retryFailedDocuments(docIds: Set<String>): Set<String> =
+        storageManager.documentWriteLock.withLock {
+            val failed = storageManager.docStatusStorage.getDocsByStatus(DocStatus.FAILED)
+            val pending = storageManager.docStatusStorage.getDocsByStatus(DocStatus.PENDING)
+            val retryable =
+                docIds.intersect(failed.keys + pending.keys).filterTo(mutableSetOf()) { id ->
+                    val doc = storageManager.fullDocs.getById(id)
+                    doc != null && doc.manifest()?.graphPurged != true
+                }
+            if (retryable.isNotEmpty()) {
+                try {
+                    val reset = retryable.intersect(failed.keys)
+                    storageManager.docStatusStorage.upsert(
+                        reset.associateWith { mapOf("status" to DocStatus.PENDING.value, "error_msg" to "") },
+                    )
+                    storageManager.docStatusStorage.indexDoneCallback()
+                    documentProcessor.pipelineProcessEnqueueDocuments(retryable)
+                } catch (failure: CancellationException) {
+                    throw failure
+                } catch (failure: Exception) {
+                    val statuses =
+                        retryable.associateWith { id ->
+                            try {
+                                storageManager.docStatusStorage.getById(id)?.get("status") as? String
+                            } catch (cancelled: CancellationException) {
+                                throw cancelled
+                            } catch (lookupFailure: Exception) {
+                                if (lookupFailure !== failure) failure.addSuppressed(lookupFailure)
+                                null
+                            }
+                        }
+                    throw DocumentRetryException(statuses, failure)
+                }
+            }
+            retryable
+        }
 
     private suspend fun pipelineEnqueueDocuments(
         input: List<String>,
@@ -66,10 +108,12 @@ class IngestionService(
         val uniqueContent = collectUniqueContent(input, filePaths)
         val uniqueNewDocIds = storageManager.docStatusStorage.filterKeys(uniqueContent.keys)
 
-        updateExistingDocs(uniqueContent, uniqueNewDocIds, trackId, filePaths)
-
         val newDocs = buildNewDocs(uniqueContent, uniqueNewDocIds, trackId)
-        if (newDocs.isEmpty()) return trackId
+        if (newDocs.isEmpty()) {
+            // A duplicate-only batch has no new processing run.
+            val tracks = storageManager.docStatusStorage.getByIds(uniqueContent.keys.toList())
+            return tracks.firstNotNullOfOrNull { (it["track_id"] as? String)?.takeIf(String::isNotBlank) }.orEmpty()
+        }
 
         saveNewDocuments(uniqueContent, uniqueNewDocIds, newDocs)
 
@@ -94,37 +138,6 @@ class IngestionService(
             uniqueContent[md5] = content to path
         }
         return uniqueContent
-    }
-
-    private suspend fun updateExistingDocs(
-        uniqueContent: Map<String, Pair<String, String>>,
-        uniqueNewDocIds: Set<String>,
-        trackId: String,
-        filePaths: List<String>?,
-    ) {
-        val existingDocIds = uniqueContent.keys - uniqueNewDocIds
-        if (filePaths == null || existingDocIds.isEmpty()) return
-
-        val updates = mutableMapOf<String, Map<String, Any>>()
-        existingDocIds.forEach { docId ->
-            val (_, path) = uniqueContent[docId] ?: return@forEach
-            updates[docId] =
-                mapOf(
-                    "status" to DocStatus.PENDING.value,
-                    "track_id" to trackId,
-                    "file_path" to path,
-                    "updated_at" to Instant.now().toString(),
-                )
-        }
-        if (updates.isEmpty()) return
-
-        storageManager.docStatusStorage.upsert(updates)
-        storageManager.fullDocs.upsert(
-            updates.mapValues { (docId, _) ->
-                val (_, path) = uniqueContent[docId]!!
-                mapOf("file_path" to path)
-            },
-        )
     }
 
     private fun buildNewDocs(
@@ -157,47 +170,56 @@ class IngestionService(
         val fullDocsData =
             uniqueNewDocIds.associateWith { docId ->
                 val (content, path) = uniqueContent[docId]!!
-                mapOf("content" to content, "file_path" to path)
+                mapOf("content" to content, "file_path" to path).withManifest(
+                    DocumentManifest(emptyList(), graphMutationStarted = false, positionalChunkIds = true),
+                )
             }
         storageManager.fullDocs.upsert(fullDocsData)
-
+        storageManager.fullDocs.indexDoneCallback()
         storageManager.docStatusStorage.upsert(newDocs)
+        storageManager.docStatusStorage.indexDoneCallback()
     }
 
     /**
      * Rebuilds the derived storage if it is empty.
      */
-    suspend fun rebuildDerivedStorageIfEmpty() {
-        val processedDocs = storageManager.docStatusStorage.getDocsByStatus(DocStatus.PROCESSED)
-        val graphEmpty = storageManager.chunkEntityRelationGraph.getAllNodes().isEmpty()
-        val chunksEmpty = storageManager.textChunks.isEmpty()
+    suspend fun rebuildDerivedStorageIfEmpty() =
+        storageManager.documentWriteLock.withLock {
+            val processedDocs =
+                storageManager.docStatusStorage.getDocsByStatus(DocStatus.PROCESSED).keys.filter { docId ->
+                    storageManager.fullDocs
+                        .getById(docId)
+                        ?.manifest()
+                        ?.graphPurged != true
+                }
+            val graphEmpty = storageManager.chunkEntityRelationGraph.getAllNodes().isEmpty()
+            val chunksEmpty = storageManager.textChunks.isEmpty()
 
-        if (processedDocs.isEmpty() || (!graphEmpty && !chunksEmpty)) {
-            return
-        }
-
-        logger.warn { "Derived stores empty but processed docs exist. Rebuilding graph/vector/kvs from persisted full_docs." }
-
-        // Clear derived stores
-        storageManager.chunkEntityRelationGraph.drop()
-        storageManager.chunksVdb.drop()
-        storageManager.entitiesVdb.drop()
-        storageManager.relationshipsVdb.drop()
-        storageManager.fullEntities.drop()
-        storageManager.fullRelations.drop()
-        storageManager.textChunks.drop()
-
-        // Mark processed docs back to pending and re-run pipeline
-        val resetStatuses =
-            processedDocs.keys.associateWith {
-                mapOf(
-                    "status" to DocStatus.PENDING.value,
-                    "updated_at" to Instant.now().toString(),
-                )
+            if (processedDocs.isEmpty() || (!graphEmpty && !chunksEmpty)) {
+                return@withLock
             }
-        storageManager.docStatusStorage.upsert(resetStatuses)
-        documentProcessor.pipelineProcessEnqueueDocuments()
-    }
+
+            for (docId in processedDocs) {
+                val doc = checkNotNull(storageManager.fullDocs.getById(docId)) { "Document $docId is missing" }
+                documentProcessor.validateRecoveryLayout(docId, doc)
+            }
+
+            // Replay saved contributions without clearing stores. Existing manual records
+            // and data in stores unaffected by the loss remain available.
+            logger.warn { "Derived stores incomplete. Replaying processed documents from persisted full_docs." }
+
+            // Mark processed docs back to pending and re-run pipeline
+            val resetStatuses =
+                processedDocs.associateWith {
+                    mapOf(
+                        "status" to DocStatus.PENDING.value,
+                        "updated_at" to Instant.now().toString(),
+                    )
+                }
+            storageManager.docStatusStorage.upsert(resetStatuses)
+            storageManager.docStatusStorage.indexDoneCallback()
+            documentProcessor.pipelineProcessEnqueueDocuments()
+        }
 
     /**
      * Gets the processing status of the documents.
@@ -210,8 +232,11 @@ class IngestionService(
      * @param docId The ID of the document to delete.
      * @return A map of the status.
      */
-    suspend fun deleteByDocId(docId: String): Map<String, String> {
-        storageManager.docStatusStorage.delete(listOf(docId))
-        return mapOf("status" to "success", "doc_id" to docId)
-    }
+    suspend fun deleteByDocId(docId: String): Map<String, String> =
+        storageManager.documentWriteLock.withLock { storageManager.purgeDocument(docId, GraphMergeText(globalConfig, tokenizer)) }
 }
+
+internal class DocumentRetryException(
+    val statuses: Map<String, String?>,
+    cause: Exception,
+) : IllegalStateException("Document retry failed during scheduling or processing", cause)

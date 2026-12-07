@@ -4,11 +4,14 @@
 
 LightRAG is a Retrieval-Augmented Generation (RAG) framework that uses graph-based knowledge representation for enhanced information retrieval. The system extracts entities and relationships from documents, builds a knowledge graph, and uses multiple retrieval modes (`local`, `global`, `hybrid`, `mix`, `naive`) for queries.
 
+LightRAG was proposed in [LightRAG: Simple and Fast Retrieval-Augmented Generation](https://arxiv.org/pdf/2410.05779). The Python package in `lightrag/` is the original implementation. The code in `kotlin-lightrag/` is a Kotlin port. When modifying the Kotlin port, preserve conformance with both the behavior of the original Python implementation and the methods described in the proposal paper.
+
 ## Project Structure
 
 Top-level directories:
 
 - **lightrag/**: Core Python package — see *Module Layout* below.
+- **kotlin-lightrag/**: Kotlin port of the Python implementation.
 - **lightrag_webui/**: React 19 + TypeScript client (Bun + Vite + Tailwind). UI components in `src/`.
 - **scripts/**: `test.sh` (preferred test runner), `setup/` interactive environment wizard (use `make env-*` rather than calling `setup.sh` directly — see *Configuration > Setup Wizard Outputs*), and release tooling.
 - **tests/**: Pytest coverage, organized into subdirectories that mirror `lightrag/` (see *Testing* below for layout). Working datasets stay in `inputs/`, `rag_storage/`, and `temp/`; deployment collateral lives in `docs/`, `k8s-deploy/`, and compose files.

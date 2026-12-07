@@ -14,6 +14,38 @@ tags:
   - name: API
     description: Ollama-compatible mock endpoints
 paths:
+  /documents/upload:
+    post:
+      summary: Parse and insert a file
+      tags: [Documents]
+      parameters:
+        - name: engine
+          in: query
+          schema:
+            type: string
+            enum: [legacy, native, mineru, docling]
+      requestBody:
+        required: true
+        content:
+          multipart/form-data:
+            schema:
+              type: object
+              required: [file]
+              properties:
+                file:
+                  type: string
+                  format: binary
+      responses:
+        '200':
+          description: Document submitted with tracking ID
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/InsertResponse'
+        '400':
+          description: Missing file or invalid document
+        '413':
+          description: File exceeds 20 MiB
   /documents/text:
     post:
       summary: Insert a single text document
@@ -84,6 +116,87 @@ paths:
                 type: array
                 items:
                   $ref: '#/components/schemas/DeleteDocResult'
+        '404':
+          description: All requested documents returned not_found.
+          content:
+            application/json:
+              schema:
+                type: array
+                items:
+                  $ref: '#/components/schemas/DeleteDocResult'
+        '409':
+          description: At least one document lacks usable graph attribution. Other documents in the response may already have been deleted.
+          content:
+            application/json:
+              schema:
+                type: array
+                items:
+                  $ref: '#/components/schemas/DeleteDocResult'
+        '500':
+          description: At least one document deletion failed. The response includes the outcome for every requested ID.
+          content:
+            application/json:
+              schema:
+                type: array
+                items:
+                  $ref: '#/components/schemas/DeleteDocResult'
+  /documents/reprocess_failed:
+    post:
+      summary: Retry selected failed documents
+      tags:
+        - Documents
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/DeleteDocRequest'
+      responses:
+        '200':
+          description: Document IDs granted a retry
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  retried_doc_ids:
+                    type: array
+                    items:
+                      type: string
+        '500':
+          description: Retry scheduling, persistence, or processing failed. Some selected documents may already have completed.
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  status:
+                    type: string
+                  message:
+                    type: string
+                  attempted_doc_ids:
+                    description: IDs selected for retry, including IDs that may not have started.
+                    type: array
+                    items:
+                      type: string
+                  completed_doc_ids:
+                    type: array
+                    items:
+                      type: string
+                  failed_doc_ids:
+                    type: array
+                    items:
+                      type: string
+                  pending_doc_ids:
+                    type: array
+                    items:
+                      type: string
+                  document_statuses:
+                    description: Last observed status for each selected ID. Null means the status was unavailable.
+                    type: object
+                    additionalProperties:
+                      type: string
+                      nullable: true
   /documents/drop:
     delete:
       summary: Drop all persisted storage
@@ -289,6 +402,10 @@ paths:
   /graph/relation/edit:
     post:
       summary: Update a relation
+      description: >
+        Weight must be finite, non-negative, and at least the number of distinct
+        evidence IDs in `source_id`. Empty IDs, `manual_creation`, and `UNKNOWN`
+        do not count as evidence. Set `source_id` to an empty string in the same update to clear the displayed evidence.
       tags:
         - Graph
       requestBody:
@@ -298,6 +415,8 @@ paths:
             schema:
               $ref: '#/components/schemas/RelationUpdateRequest'
       responses:
+        '400':
+          description: Invalid relation data or weight
         '200':
           description: Update result
           content:
@@ -325,6 +444,10 @@ paths:
   /graph/relation/create:
     post:
       summary: Create a relation
+      description: >
+        Weight must be finite, non-negative, and at least the number of distinct
+        evidence IDs in `source_id`. Empty IDs, `manual_creation`, and `UNKNOWN`
+        do not count as evidence. Omit `source_id` to create a relation without evidence.
       tags:
         - Graph
       requestBody:
@@ -334,6 +457,8 @@ paths:
             schema:
               $ref: '#/components/schemas/RelationCreateRequest'
       responses:
+        '400':
+          description: Invalid relation data or weight
         '200':
           description: Create result
           content:
@@ -457,6 +582,7 @@ components:
           type: string
         track_id:
           type: string
+          description: For a duplicate-only request, an existing track ID if present, or an empty string for untracked legacy documents.
       required:
         - status
         - message
@@ -475,7 +601,10 @@ components:
       properties:
         status:
           type: string
+          enum: [success, not_found, conflict, error]
         doc_id:
+          type: string
+        message:
           type: string
       required:
         - status
@@ -494,15 +623,57 @@ components:
         mode:
           type: string
           enum: [mix, naive, local, global, hybrid, bypass]
-          default: hybrid
+          default: mix
         only_need_context:
+          type: boolean
+        only_need_prompt:
+          type: boolean
+        max_entity_tokens:
+          type: integer
+          default: 6000
+        max_relation_tokens:
+          type: integer
+          default: 8000
+        max_total_tokens:
+          type: integer
+          default: 30000
+        user_prompt:
+          type: string
+        conversation_history:
+          type: array
+          maxItems: 128
+          items:
+            type: object
+            required: [role, content]
+            properties:
+              role:
+                type: string
+                enum: [user, assistant, system]
+              content:
+                type: string
+                maxLength: 32768
+        disable_user_prompt_prefix:
+          type: boolean
+        include_references:
           type: boolean
         response_type:
           type: string
           default: "String"
         top_k:
           type: integer
-          default: 5
+          default: 40
+        hl_keywords:
+          type: array
+          maxItems: 64
+          items:
+            type: string
+            maxLength: 512
+        ll_keywords:
+          type: array
+          maxItems: 64
+          items:
+            type: string
+            maxLength: 512
         high_level_keywords:
           type: array
           items:
@@ -513,6 +684,12 @@ components:
           items:
             type: string
           default: []
+        chunk_top_k:
+          type: integer
+          default: 20
+        enable_rerank:
+          type: boolean
+          description: When omitted, follows RERANK_BY_DEFAULT. When that setting is unset, reranking defaults to true.
         max_token_for_text_unit:
           type: integer
       required:
@@ -522,6 +699,15 @@ components:
       properties:
         response:
           type: string
+        references:
+          type: array
+          items:
+            type: object
+            properties:
+              reference_id:
+                type: string
+              file_path:
+                type: string
       required:
         - response
     GraphLabelsResponse:

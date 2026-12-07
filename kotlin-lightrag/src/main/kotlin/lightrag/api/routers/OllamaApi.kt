@@ -1,14 +1,12 @@
 package lightrag.api.routers
 
-import dev.langchain4j.data.message.SystemMessage
-import dev.langchain4j.data.message.UserMessage
+import dev.langchain4j.data.message.ChatMessage
 import dev.langchain4j.model.chat.ChatModel
 import dev.langchain4j.model.chat.StreamingChatModel
-import dev.langchain4j.model.chat.response.ChatResponse
-import dev.langchain4j.model.chat.response.StreamingChatResponseHandler
 import io.github.oshai.kotlinlogging.KotlinLogging
 import io.ktor.http.HttpStatusCode
 import io.ktor.server.application.Application
+import io.ktor.server.application.ApplicationCall
 import io.ktor.server.application.call
 import io.ktor.server.request.receive
 import io.ktor.server.response.respond
@@ -18,10 +16,16 @@ import io.ktor.server.routing.get
 import io.ktor.server.routing.post
 import io.ktor.server.routing.route
 import io.ktor.server.routing.routing
-import kotlinx.coroutines.channels.Channel
 import kotlinx.serialization.SerialName
 import kotlinx.serialization.Serializable
+import lightrag.core.InvalidQueryInput
 import lightrag.core.LightRAG
+import lightrag.core.QueryParam
+import lightrag.core.normalizedQueryInput
+import lightrag.core.parseOllamaQuery
+import lightrag.core.validateQueryRequestText
+import lightrag.operate.buildAnswerMessages
+import lightrag.operate.streamAnswer
 
 private val logger = KotlinLogging.logger {}
 
@@ -96,6 +100,7 @@ data class OllamaGenerateRequest(
     val model: String,
     val prompt: String,
     val stream: Boolean = false,
+    val system: String? = null,
 )
 
 /**
@@ -109,6 +114,7 @@ data class OllamaChatRequest(
     val model: String,
     val messages: List<OllamaMessage>,
     val stream: Boolean = false,
+    val system: String? = null,
 )
 
 /**
@@ -125,12 +131,13 @@ data class OllamaMessage(
 /**
  * Configures the Ollama-compatible API routes for the Ktor application.
  *
- * @param rag The LightRAG instance (currently unused).
+ * @param rag The LightRAG instance used for retrieval modes.
  * @param chatModel The chat model used to power the API responses.
  */
 fun Application.configureOllamaRoutes(
     rag: LightRAG,
     chatModel: ChatModel,
+    streamingChatModel: StreamingChatModel? = chatModel as? StreamingChatModel,
 ) {
     logger.info {
         "Configuring Ollama-compatible routes with chat model ${chatModel::class.simpleName} and storage ${rag.storageManager::class.simpleName}"
@@ -148,73 +155,112 @@ fun Application.configureOllamaRoutes(
 
             post("/generate") {
                 val request = call.receive<OllamaGenerateRequest>()
-                val streamingModel = chatModel as? StreamingChatModel
-                if (request.stream && streamingModel != null) {
-                    call.respondTextWriter {
-                        val channel = Channel<String>(Channel.UNLIMITED)
-                        streamingModel.chat(
-                            listOf(UserMessage(request.prompt)),
-                            object : StreamingChatResponseHandler {
-                                override fun onPartialResponse(partialResponse: String) {
-                                    channel.trySend(partialResponse)
-                                }
-
-                                override fun onCompleteResponse(response: ChatResponse) {
-                                    channel.close()
-                                }
-
-                                override fun onError(error: Throwable) {
-                                    channel.close(error)
-                                }
-                            },
-                        )
-                        for (token in channel) {
-                            write(token)
-                            flush()
-                        }
-                    }
-                } else {
-                    val response = chatModel.chat(listOf(UserMessage(request.prompt)))
-                    call.respond(mapOf("response" to (response.aiMessage()?.text() ?: "")))
+                try {
+                    validateQueryRequestText(request.prompt, request.system, emptyList())
+                    normalizedQueryInput(request.prompt, "bypass")
+                } catch (e: InvalidQueryInput) {
+                    call.respondText(e.message.orEmpty(), status = HttpStatusCode.BadRequest)
+                    return@post
                 }
+                val messages = buildAnswerMessages(request.system?.takeIf { it.isNotBlank() }, request.prompt, emptyList())
+                call.respondWithModel(chatModel, streamingChatModel, request.stream, messages)
             }
 
             post("/chat") {
                 val request = call.receive<OllamaChatRequest>()
-                val prompt =
-                    request.messages.joinToString("\n") { message ->
-                        "${message.role}: ${message.content}"
+                val last = request.messages.lastOrNull()
+                if (last == null || last.role != "user" || last.content.isBlank()) {
+                    call.respondText("The last message must be a non-blank user message", status = HttpStatusCode.BadRequest)
+                    return@post
+                }
+                val history =
+                    request.messages.dropLast(1).map {
+                        mapOf("role" to it.role, "content" to it.content)
                     }
-                val streamingModel = chatModel as? StreamingChatModel
-                if (request.stream && streamingModel != null) {
-                    call.respondTextWriter {
-                        val channel = Channel<String>(Channel.UNLIMITED)
-                        streamingModel.chat(
-                            listOf(SystemMessage(prompt), UserMessage(request.messages.lastOrNull()?.content ?: "")),
-                            object : StreamingChatResponseHandler {
-                                override fun onPartialResponse(partialResponse: String) {
-                                    channel.trySend(partialResponse)
-                                }
-
-                                override fun onCompleteResponse(response: ChatResponse) {
-                                    channel.close()
-                                }
-
-                                override fun onError(error: Throwable) {
-                                    channel.close(error)
-                                }
-                            },
-                        )
-                        for (token in channel) {
-                            write(token)
-                            flush()
-                        }
+                val input = parseOllamaQuery(last.content)
+                val direct = input.mode == "bypass" || (!request.stream && "\n<chat_history>\nUSER:" in input.query)
+                val question =
+                    try {
+                        validateQueryRequestText(last.content, request.system, history)
+                        normalizedQueryInput(input.query, if (direct) "bypass" else input.mode)
+                    } catch (e: InvalidQueryInput) {
+                        call.respondText(e.message.orEmpty(), status = HttpStatusCode.BadRequest)
+                        return@post
                     }
+                val system = request.system?.takeIf { it.isNotBlank() }
+                if (direct) {
+                    val instructions = listOfNotNull(system, input.userPrompt).joinToString("\n\n").ifBlank { null }
+                    val messages = buildAnswerMessages(instructions, question, history)
+                    call.respondWithModel(chatModel, streamingChatModel, request.stream, messages)
                 } else {
-                    val response = chatModel.chat(listOf(UserMessage(prompt)))
-                    call.respond(mapOf("response" to (response.aiMessage()?.text() ?: "")))
+                    val result =
+                        rag.query(
+                            question,
+                            QueryParam(
+                                mode = input.mode,
+                                stream = request.stream,
+                                onlyNeedContext = input.onlyNeedContext,
+                                conversationHistory = history,
+                                userPrompt = input.userPrompt,
+                                topK = 60,
+                            ),
+                            systemPrompt =
+                                system?.let {
+                                    val rendered =
+                                        lightrag.operate.renderQueryTemplate(
+                                            it,
+                                            mapOf("context_data" to "", "content_data" to ""),
+                                        )
+                                    val unescaped = lightrag.operate.renderQueryTemplate(it, emptyMap())
+                                    val defaultTemplate =
+                                        if (input.mode == "naive") {
+                                            lightrag.utils.Prompts.NAIVE_RAG_RESPONSE
+                                        } else {
+                                            lightrag.utils.Prompts.RAG_RESPONSE
+                                        }
+                                    if (rendered != unescaped) it else "$defaultTemplate\n\n$it"
+                                },
+                        )
+                    val tokens = result?.responseIterator
+                    if (request.stream && tokens != null) {
+                        call.respondTextWriter {
+                            tokens.collect { token ->
+                                write(token)
+                                flush()
+                            }
+                        }
+                    } else {
+                        call.respond(mapOf("response" to (result?.content ?: "No response generated")))
+                    }
                 }
             }
         }
+    }
+}
+
+private suspend fun ApplicationCall.respondWithModel(
+    chatModel: ChatModel,
+    streamingChatModel: StreamingChatModel?,
+    stream: Boolean,
+    messages: List<ChatMessage>,
+) {
+    if (stream && streamingChatModel != null) {
+        respondTextWriter {
+            streamAnswer(streamingChatModel, messages).collect { token ->
+                write(token)
+                flush()
+            }
+        }
+    } else {
+        respond(
+            mapOf(
+                "response" to
+                    chatModel
+                        .chat(messages)
+                        .aiMessage()
+                        ?.text()
+                        .orEmpty(),
+            ),
+        )
     }
 }

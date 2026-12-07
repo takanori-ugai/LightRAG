@@ -15,6 +15,8 @@ import lightrag.core.LightRagOverrides
 import lightrag.core.Neo4jConfig
 import lightrag.llm.DualChatModel
 import lightrag.llm.LLMFactory
+import lightrag.operate.configuredReranker
+import lightrag.operate.loadUserPromptPrefix
 import lightrag.services.IngestionService
 import lightrag.services.QueryService
 import lightrag.services.StorageManager
@@ -56,13 +58,17 @@ val appModule =
                 mongodb =
                     MongoDbConfig(
                         uri = System.getenv("MONGO_URI") ?: mongodbConfig.getString("uri"),
-                        database = System.getenv("MONGO_DB") ?: mongodbConfig.getString("database"),
+                        database = System.getenv("MONGO_DATABASE") ?: System.getenv("MONGO_DB") ?: mongodbConfig.getString("database"),
                     ),
                 storage =
                     StorageConfig(
-                        workingDir = storageConfig.getString("working_dir"),
-                        graphStorageName = storageConfig.getString("graph_storage_name"),
-                        vectorStorageName = storageConfig.getString("vector_storage_name"),
+                        workingDir = System.getenv("WORKING_DIR") ?: storageConfig.getString("working_dir"),
+                        graphStorageName = System.getenv("LIGHTRAG_GRAPH_STORAGE") ?: storageConfig.getString("graph_storage_name"),
+                        vectorStorageName = System.getenv("LIGHTRAG_VECTOR_STORAGE") ?: storageConfig.getString("vector_storage_name"),
+                        workspace = System.getenv("WORKSPACE") ?: "",
+                        kvStorageName = System.getenv("LIGHTRAG_KV_STORAGE") ?: "JsonKVStorage",
+                        docStatusStorageName = System.getenv("LIGHTRAG_DOC_STATUS_STORAGE") ?: "JsonDocStatusStorage",
+                        enableLlmCache = System.getenv("ENABLE_LLM_CACHE")?.toBoolean() ?: false,
                     ),
                 addonConfig =
                     AddonConfigConfig(
@@ -117,6 +123,10 @@ val appModule =
                 workingDir = lightRagConfig.storage.workingDir,
                 graphStorageName = lightRagConfig.storage.graphStorageName,
                 vectorStorageName = lightRagConfig.storage.vectorStorageName,
+                workspace = lightRagConfig.storage.workspace,
+                kvStorageName = lightRagConfig.storage.kvStorageName,
+                docStatusStorageName = lightRagConfig.storage.docStatusStorageName,
+                enableLlmCache = lightRagConfig.storage.enableLlmCache,
                 addonConfig =
                     AddonConfig(
                         neo4j = lightRagConfig.neo4j,
@@ -168,16 +178,38 @@ val appModule =
             val chunkOverlapTokenSize = overrides.chunkOverlapTokenSize ?: 100
             val entityTypes = overrides.entityTypes ?: listOf("Person", "Organization", "Location", "Event", "Concept")
             val language = overrides.language ?: "English"
+            val reranker = configuredReranker(System.getenv())
             mapOf(
+                "rerank_model_func" to reranker,
+                "enable_content_headings" to (System.getenv("ENABLE_CONTENT_HEADINGS")?.toBoolean() ?: true),
+                "user_prompt_prefix" to loadUserPromptPrefix(System.getenv()),
+                "min_rerank_score" to (System.getenv("MIN_RERANK_SCORE")?.toDouble() ?: 0.0),
                 "llm_model_func" to appConfig.chatModel,
                 "embedding_func" to appConfig.embeddingModel,
                 "neo4j" to get<LightRagConfig>().neo4j,
+                "mongo_uri" to get<LightRagConfig>().mongodb.uri,
+                "mongo_database" to get<LightRagConfig>().mongodb.database,
                 "chunk_token_size" to chunkTokenSize,
                 "chunk_overlap_token_size" to chunkOverlapTokenSize,
                 "entity_types" to entityTypes,
+                "kg_chunk_pick_method" to (System.getenv("KG_CHUNK_PICK_METHOD") ?: "VECTOR"),
+                "related_chunk_number" to (System.getenv("RELATED_CHUNK_NUMBER")?.toInt() ?: 5),
+                "entity_extract_max_gleaning" to (System.getenv("MAX_GLEANING")?.toInt() ?: 1),
+                "max_extract_input_tokens" to (System.getenv("MAX_EXTRACT_INPUT_TOKENS")?.toInt() ?: 20480),
+                "force_llm_summary_on_merge" to (System.getenv("FORCE_LLM_SUMMARY_ON_MERGE")?.toInt() ?: 8),
+                "summary_max_tokens" to (System.getenv("SUMMARY_MAX_TOKENS")?.toInt() ?: 1200),
+                "summary_length_recommended" to (System.getenv("SUMMARY_LENGTH_RECOMMENDED")?.toInt() ?: 600),
+                "summary_context_size" to (System.getenv("SUMMARY_CONTEXT_SIZE")?.toInt() ?: 12000),
+                "source_ids_limit_method" to System.getenv("SOURCE_IDS_LIMIT_METHOD"),
+                "max_source_ids_per_entity" to System.getenv("MAX_SOURCE_IDS_PER_ENTITY")?.toIntOrNull(),
+                "max_source_ids_per_relation" to System.getenv("MAX_SOURCE_IDS_PER_RELATION")?.toIntOrNull(),
+                "max_file_paths" to System.getenv("MAX_FILE_PATHS")?.toIntOrNull(),
+                "file_path_more_placeholder" to System.getenv("FILE_PATH_MORE_PLACEHOLDER"),
+                "embedding_token_limit" to System.getenv("EMBEDDING_TOKEN_LIMIT")?.toIntOrNull(),
                 "language" to language,
+                "keyword_model_id" to "openai:${get<LightRagConfig>().openai.chatModelName}",
                 "working_dir" to appConfig.workingDir,
-                "enable_llm_cache" to (appConfig.hashingKv != null),
+                "enable_llm_cache" to (appConfig.enableLlmCache || appConfig.hashingKv != null),
             ) + appConfig.addonConfig.toMap()
         }
 
@@ -195,6 +227,11 @@ val appModule =
                 textChunksStorageOverride = appConfig.textChunksStorageOverride,
                 fullEntitiesStorageOverride = appConfig.fullEntitiesStorageOverride,
                 fullRelationsStorageOverride = appConfig.fullRelationsStorageOverride,
+                workspace = appConfig.workspace,
+                kvStorageName = appConfig.kvStorageName,
+                docStatusStorageName = appConfig.docStatusStorageName,
+                enableLlmCache = appConfig.enableLlmCache,
+                cacheOverride = appConfig.hashingKv,
             )
         }
 
@@ -208,11 +245,12 @@ val appModule =
         }
 
         single {
-            val appConfig = get<AppConfig>()
+            val storageManager = get<StorageManager>()
             QueryService(
                 storageManager = get(),
                 chatModel = get(),
-                hashingKv = appConfig.hashingKv,
+                hashingKv = storageManager.llmCache,
+                streamingChatModel = get<StreamingChatModel>(),
                 globalConfig = get(named("globalConfig")),
                 tokenizer = get(named("tokenizer")),
                 decoder = get(named("decoder")),
