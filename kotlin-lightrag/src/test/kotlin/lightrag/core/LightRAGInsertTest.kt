@@ -176,7 +176,13 @@ class LightRAGInsertTest {
                 val secondTrack = rag.insert(second)
                 kotlin.test.assertTrue(rag.insert(listOf(first, second)) in setOf(firstTrack, secondTrack))
                 val firstId = lightrag.utils.computeMd5(first)
-                rag.storageManager.docStatusStorage.upsert(mapOf(firstId to mapOf("track_id" to "")))
+                val secondId = lightrag.utils.computeMd5(second)
+                val statuses = rag.storageManager.docStatusStorage
+                kotlin.test.assertTrue(firstTrack.isNotBlank())
+                kotlin.test.assertTrue(secondTrack.isNotBlank())
+                assertEquals(firstTrack, statuses.getById(firstId)?.get("track_id"))
+                assertEquals(secondTrack, statuses.getById(secondId)?.get("track_id"))
+                statuses.upsert(mapOf(firstId to mapOf("track_id" to "")))
                 assertEquals("", rag.insert(first))
                 assertEquals(
                     2,

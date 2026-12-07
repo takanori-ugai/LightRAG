@@ -28,31 +28,41 @@ internal class GraphMergeText(
             val total = descriptions.sumOf { tokenizer(it).size }
             if (descriptions.size < threshold && total < maxDescriptionTokens) break
 
-            val batches = mutableListOf<List<String>>()
-            var batch = emptyList<String>()
-            for (description in descriptions) {
-                val next = batch + description
-                if (batch.isNotEmpty() && tokenizer(render(type, name, next)).size > contextSize) {
-                    batches.add(batch)
-                    batch = listOf(description)
-                } else {
-                    batch = next
-                }
-            }
-            if (batch.isNotEmpty()) batches.add(batch)
-            // If even two fragments cannot share a prompt, retain their text verbatim.
-            if (batches.size == descriptions.size) break
+            val prompts = batchPrompts(type, name, descriptions)
+            if (prompts.all { (_, prompt) -> prompt == null }) break
             descriptions =
-                batches.map { items ->
-                    val prompt = render(type, name, items)
-                    if (items.size == 1 || tokenizer(prompt).size > contextSize) {
-                        items.joinToString(Constants.GRAPH_FIELD_SEP)
-                    } else {
-                        chat.chat(prompt).trim().ifBlank { items.joinToString(Constants.GRAPH_FIELD_SEP) }
-                    }
+                prompts.map { (items, prompt) ->
+                    prompt?.let { chat.chat(it).trim() }.orEmpty().ifBlank { items.joinToString(Constants.GRAPH_FIELD_SEP) }
                 }
         }
         return descriptions.joinToString(Constants.GRAPH_FIELD_SEP)
+    }
+
+    private fun batchPrompts(
+        type: String,
+        name: String,
+        descriptions: List<String>,
+    ): List<Pair<List<String>, String?>> {
+        val completePrompt = render(type, name, descriptions)
+        if (tokenizer(completePrompt).size <= contextSize) return listOf(descriptions to completePrompt)
+
+        val batches = mutableListOf<Pair<List<String>, String?>>()
+        var batch = listOf(descriptions.first())
+        var prompt: String? = null
+        for (description in descriptions.drop(1)) {
+            val next = batch + description
+            val rendered = render(type, name, next)
+            if (tokenizer(rendered).size > contextSize) {
+                batches.add(batch to prompt)
+                batch = listOf(description)
+                prompt = null
+            } else {
+                batch = next
+                prompt = rendered
+            }
+        }
+        batches.add(batch to prompt)
+        return batches
     }
 
     private val embeddingLimit = (config["embedding_token_limit"] as? Number)?.toInt() ?: 0

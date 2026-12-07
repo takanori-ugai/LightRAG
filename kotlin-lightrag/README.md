@@ -52,13 +52,13 @@ The vector backend requires MongoDB Vector Search and permission to manage searc
 
 Stop all writers and back up the database. For each legacy collection, verify the workspace and storage family of its rows, then copy the rows into a new collection named `lightrag.v2.<family>.<workspace>.<namespace>`. Encode the workspace and namespace as unpadded base64url UTF-8. Use the effective workspace, including any `MONGODB_WORKSPACE` override. The default workspace encodes to an empty string.
 
-Use `graph` for the graph namespace, `kv` for document and bookkeeping KV namespaces, `status` for `doc_status`, and `vector` for vector namespaces. For example, the default workspace's `full_docs` becomes `lightrag.v2.kv..ZnVsbF9kb2Nz`. Preserve each document's BSON fields and `_id`. Verify row counts before starting the server, which creates the required status and vector indexes. Keep the legacy collections as a backup.
+The storage families are `graph`, `kv`, `status`, and `vector`. The graph namespace is set by `MONGO_KG_COLLECTION` and defaults to `MDB_KG`, giving `lightrag.v2.graph..TURCX0tH` in the default workspace. In that same workspace, the KV namespace `full_docs` becomes `lightrag.v2.kv..ZnVsbF9kb2Nz`. Preserve each document's BSON fields and `_id`. Verify row counts before starting the server, which creates the required status and vector indexes. Keep the legacy collections as a backup.
 
 A populated legacy collection with no destination causes startup to fail with both names. If a legacy name was shared by several workspaces or storage families, copy each verified subset to its own destination. If you verify a destination has no legacy rows, create the destination empty. Use a backup or restore the affected workspace from its source documents if ownership cannot be established.
 
 
 
-Neo4j stores workspace membership in a dedicated label and keeps entity type as a property. During startup it adds the new label to legacy nodes with one identifiable workspace label, leaving the legacy labels and relationships intact. Stop older graph writers before upgrading. If startup reports ambiguous legacy ownership, verify the affected node’s owner from the original workspace records. Migrate the verified owner first when its labels are unambiguous, or correct the labels from those records before restarting. Workspace full-text indexes are created under new, workspace-specific names.
+Neo4j stores workspace membership in a dedicated label and keeps entity type as a property. During startup it adds the new label to legacy nodes whose only label is the workspace label, leaving the legacy labels and relationships intact. Stop older graph writers before upgrading. If startup reports ambiguous legacy ownership, verify the affected node’s owner from the original workspace records. Migrate the verified owner first when its labels are unambiguous, or correct the labels from those records before restarting. Workspace full-text indexes are created under new, workspace-specific names.
 
 Run the storage integration tests from the repository root with Docker running:
 

@@ -232,13 +232,13 @@ class Neo4jGraphStorage(
                         """
                         MATCH (n:`$legacyLabel`)
                         WHERE n.entity_id IS NOT NULL AND n._lightrag_workspace IS NULL
-                        RETURN elementId(n) AS id, labels(n) AS labels, n.entity_type AS type
+                        RETURN elementId(n) AS id, labels(n) AS labels
                         """.trimIndent(),
                     ).list()
             val owned =
                 candidates.map { row ->
                     val id = row["id"].asString()
-                    requireLegacyNeo4jOwnership(workspace, row["labels"].asList { it.asString() }, row["type"].asString(null), id)
+                    requireLegacyNeo4jOwnership(workspace, row["labels"].asList { it.asString() }, id)
                     id
                 }
             if (owned.isNotEmpty()) {
@@ -1377,9 +1377,8 @@ class Neo4jGraphStorage(
 internal fun requireLegacyNeo4jOwnership(
     workspace: String,
     labels: List<String>,
-    type: String?,
     id: String,
 ) {
-    if (labels == listOf(workspace) || labels.filterNot { it == type } == listOf(workspace)) return
+    if (labels == listOf(workspace)) return
     error("Ambiguous legacy Neo4j workspace ownership for node $id")
 }

@@ -432,13 +432,11 @@ suspend fun mergeNodesAndEdges(
 
     for ((name, candidates) in nodes) {
         val existing = if (mergeExisting) knowledgeGraphInst.getNode(name).orEmpty() else emptyMap()
-        val previous = if (mergeExisting) entityChunks.trackedSources(name, existing["source_id"]) else emptyList()
+        val previous = if (mergeExisting) entityChunks.trackedSourcesForRecord(name, existing) else emptyList()
         val full = rebuiltEntitySources[name] ?: (previous + candidates.map { it.sourceId }).filter(::isEvidence).distinct()
         val visible = sourceLimits.visible(full, relation = false)
-        val accepted =
-            candidates.filter {
-                accepts(it.sourceId, visible, full)
-            }
+        val descriptionSources = if (mergeExisting) full else listOf(candidates.first().sourceId)
+        val accepted = candidates.filter { accepts(it.sourceId, visible, descriptionSources) }
         nodeTracking[name] = full
         if (existing.isNotEmpty() && accepted.isEmpty()) continue
 
@@ -478,7 +476,7 @@ suspend fun mergeNodesAndEdges(
         val existing = if (mergeExisting) knowledgeGraphInst.getEdge(src, tgt).orEmpty() else emptyMap()
         // Legacy rows can establish applied evidence only from their visible projection.
         val appliedBefore = existing["applied_source_ids"] ?: existing["source_id"]
-        val previous = if (mergeExisting) relationChunks.trackedSources(key, appliedBefore) else emptyList()
+        val previous = if (mergeExisting) relationChunks.trackedSourcesForRecord(key, existing, appliedBefore) else emptyList()
         val full = rebuiltRelationSources[key] ?: (previous + candidates.map { it.sourceId }).filter(::isEvidence).distinct()
         val visible = sourceLimits.visible(full, relation = true)
         val accepted =
@@ -545,12 +543,12 @@ suspend fun mergeNodesAndEdges(
                     ),
                 )
             } else if (mergeExisting) {
-                val previousNodeSources = nodeTracking[name] ?: entityChunks.trackedSources(name, node["source_id"])
+                val previousNodeSources = nodeTracking[name] ?: entityChunks.trackedSourcesForRecord(name, node)
                 val combined = (previousNodeSources + full).distinct()
                 if (combined != previousNodeSources) nodeTracking[name] = combined
                 val nodeSourceId = sourceLimits.visible(combined, relation = false).joinToString(Constants.GRAPH_FIELD_SEP)
                 if (nodeSourceId != node["source_id"] ||
-                    entitiesVdb.getById(entityVectorId(name))?.get("source_id") != nodeSourceId
+                    (name !in stagedNodes && entitiesVdb.getById(entityVectorId(name))?.get("source_id") != nodeSourceId)
                 ) {
                     stageNode(name, node + ("source_id" to nodeSourceId))
                 }

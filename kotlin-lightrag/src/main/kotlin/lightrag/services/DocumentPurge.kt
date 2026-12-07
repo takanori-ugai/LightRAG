@@ -12,7 +12,7 @@ import lightrag.operate.graphSources
 import lightrag.operate.hasManualContribution
 import lightrag.operate.mergeNodesAndEdges
 import lightrag.operate.relationKey
-import lightrag.operate.trackedSources
+import lightrag.operate.trackedSourcesForRecord
 import lightrag.operate.writeSources
 import lightrag.utils.computeMd5
 
@@ -179,7 +179,7 @@ private suspend fun StorageManager.purgeGraph(
     // Check authoritative tracking as well as the graph projection before deleting carriers.
     for (node in graph.getAllNodes()) {
         val name = (node["entity_id"] ?: node["id"]) as? String ?: continue
-        if (name !in candidateEntities && entityChunks.trackedSources(name, node["source_id"] as? String).any { it in removedIds }) {
+        if (name !in candidateEntities && entityChunks.trackedSourcesForRecord(name, node).any { it in removedIds }) {
             throw MissingContributionException("Graph contributions changed since ingestion")
         }
     }
@@ -187,7 +187,7 @@ private suspend fun StorageManager.purgeGraph(
         val src = edge["source"] as? String ?: continue
         val tgt = edge["target"] as? String ?: continue
         val key = relationKey(src, tgt)
-        if (key !in manifest.edges && relationChunks.trackedSources(key, edge["source_id"] as? String).any { it in removedIds }) {
+        if (key !in manifest.edges && relationChunks.trackedSourcesForRecord(key, edge).any { it in removedIds }) {
             throw MissingContributionException("Graph contributions changed since ingestion")
         }
     }
@@ -201,10 +201,10 @@ private suspend fun StorageManager.purgeGraph(
     val edgeSources = mutableMapOf<String, List<String>>()
     for (name in candidateEntities) {
         val node = graph.getNode(name)
-        val sources = entityChunks.trackedSources(name, node?.get("source_id"))
+        val sources = entityChunks.trackedSourcesForRecord(name, node)
         refuseUnrecoverableManualContribution(node, sources, removedIds)
         val remaining = sources.filterNot { it in removedIds }
-        val sourceFreePlaceholder = sources.isEmpty() && node?.get("purge_placeholder") == "true"
+        val sourceFreePlaceholder = sources.isEmpty() && node?.get("purge_placeholder") == "true" && !node.hasManualContribution()
         if (!sourceFreePlaceholder && sources.none { it in removedIds } &&
             node?.get("source_id").graphSources().none { it in removedIds }
         ) {
@@ -217,7 +217,11 @@ private suspend fun StorageManager.purgeGraph(
         }
         val explicit = mutableListOf<EntityExtractionResult>()
         val endpoints = mutableListOf<EntityExtractionResult>()
-        for (id in sourceLimits.visible(remaining, relation = false).ifEmpty { remaining.take(1) }) {
+        val selected =
+            sourceLimits.visible(remaining, relation = false).ifEmpty {
+                listOf(remaining.firstOrNull { id -> owner(id).nodes[name].orEmpty().any { it.sourceId == id } } ?: remaining.first())
+            }
+        for (id in selected) {
             val contribution = owner(id)
             val nodes = contribution.nodes[name].orEmpty().filter { it.sourceId == id }
             if (nodes.isNotEmpty()) {
@@ -238,7 +242,7 @@ private suspend fun StorageManager.purgeGraph(
         val first = entries.first()
         val (src, tgt) = listOf(first.srcId, first.tgtId).sorted()
         val edge = graph.getEdge(src, tgt)
-        val sources = relationChunks.trackedSources(key, edge?.get("source_id"))
+        val sources = relationChunks.trackedSourcesForRecord(key, edge)
         refuseUnrecoverableManualContribution(edge, sources, removedIds)
         if (sources.none { it in removedIds } && edge?.get("source_id").graphSources().none { it in removedIds }) continue
         val remaining = sources.filterNot { it in removedIds }

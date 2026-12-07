@@ -301,7 +301,34 @@ class DocumentPurgeTest {
         }
 
     @Test
-    fun `relation-only purge removes endpoint placeholders once the final edge is gone`() =
+    fun `zero entity source cap prefers surviving explicit evidence over an earlier endpoint`() =
+        runBlocking {
+            val model = mockk<ChatModel>()
+            val endpoint =
+                ChatResponse
+                    .builder()
+                    .aiMessage(
+                        AiMessage(
+                            """{"entities":[],"relations":[{"source":"A","target":"B","keywords":"link","description":"endpoint"}]}""",
+                        ),
+                    ).build()
+            every { model.chat(any<ChatRequest>()) } returnsMany listOf(extraction("removed"), endpoint, extraction("explicit"))
+            val config =
+                mapOf("llm_model_func" to model, "entity_extract_max_gleaning" to 0, "max_source_ids_per_entity" to 0)
+            val manager = StorageManager(directory.root.path, TestEmbeddings.mockEmbeddingModel(), globalConfig = config)
+            manager.initialize()
+            val service = IngestionService(manager, config, { it.map(Char::code) }, { it.map(Int::toChar).joinToString("") })
+            service.insert("removed")
+            service.insert("earlier endpoint")
+            service.insert("explicit")
+            assertEquals("success", service.deleteByDocId(computeMd5("removed"))["status"])
+            val node = assertNotNull(manager.graphStorage.getNode("A"))
+            assertEquals("explicit", node["description"])
+            assertEquals("", node["source_id"])
+        }
+
+    @Test
+    fun `relation-only purge removes untouched placeholders and preserves manual edits`() =
         runBlocking {
             val model = mockk<ChatModel>()
             every { model.chat(any<ChatRequest>()) } returns
@@ -322,8 +349,9 @@ class DocumentPurgeTest {
             service.insert("second")
             assertEquals("success", service.deleteByDocId(computeMd5("first"))["status"])
             assertEquals("true", manager.graphStorage.getNode("A")?.get("purge_placeholder"))
+            manager.graphStorage.upsertNode("A", mapOf("description" to "manual", "manual_contribution" to "true"))
             assertEquals("success", service.deleteByDocId(computeMd5("second"))["status"])
-            assertNull(manager.graphStorage.getNode("A"))
+            assertEquals("manual", manager.graphStorage.getNode("A")?.get("description"))
             assertNull(manager.graphStorage.getNode("B"))
             assertNull(manager.graphStorage.getEdge("A", "B"))
         }

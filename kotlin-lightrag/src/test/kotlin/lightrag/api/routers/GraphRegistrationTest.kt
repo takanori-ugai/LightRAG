@@ -22,6 +22,7 @@ import lightrag.utils.computeMd5
 import org.junit.Rule
 import org.junit.Test
 import org.junit.rules.TemporaryFolder
+import java.io.File
 import java.net.URI
 import java.net.http.HttpClient
 import java.net.http.HttpRequest
@@ -88,6 +89,50 @@ class GraphRegistrationTest {
         }
 
     @Test
+    fun `failed relation snapshot can be completed by the matching create`() =
+        runBlocking<Unit> {
+            val manager = StorageManager(directory.root.path, TestEmbeddings.mockEmbeddingModel(), globalConfig = emptyMap())
+            manager.initialize()
+            val graph = manager.graphStorage
+            for (node in listOf("A", "B")) graph.upsertNode(node, mapOf("entity_id" to node))
+            val snapshot = File(directory.root, "graph_${graph.namespace}.json")
+            check(snapshot.mkdir())
+            withGraphRoutes(manager) { post ->
+                val create = """{"source_entity":"A","target_entity":"B","relation_data":{"source_id":"chunk"}}"""
+                assertEquals(500, post("relation/create", create).statusCode())
+                assertEquals("chunk", graph.getEdge("A", "B")?.get("source_id"))
+                assertNull(manager.relationChunks.getById("A#B"))
+                assertEquals(400, post("relation/create", create.replace("chunk", "different")).statusCode())
+                check(snapshot.delete())
+                assertEquals(200, post("relation/create", create).statusCode())
+                assertEquals(listOf("chunk"), manager.relationChunks.getById("A#B")?.get("chunk_ids"))
+                assertEquals(400, post("relation/create", create).statusCode())
+            }
+        }
+
+    @Test
+    fun `unpublished rename cannot overwrite an independently created target`() =
+        runBlocking<Unit> {
+            val manager = StorageManager(directory.root.path, TestEmbeddings.mockEmbeddingModel(), globalConfig = emptyMap())
+            manager.initialize()
+            val graph = manager.graphStorage
+            graph.upsertNode("A", mapOf("entity_id" to "A"))
+            val tracking = File(directory.root, "kv_store_entity_chunks.json")
+            check(tracking.mkdir())
+            withGraphRoutes(manager) { post ->
+                val rename = """{"entity_name":"A","updated_data":{"entity_name":"B"},"allow_rename":true}"""
+                assertEquals(500, post("entity/edit", rename).statusCode())
+                assertNull(graph.getNode("B"))
+                check(tracking.delete())
+                val create = """{"entity_name":"B","entity_data":{"description":"independent"}}"""
+                assertEquals(200, post("entity/create", create).statusCode())
+                assertEquals(400, post("entity/edit", rename).statusCode())
+                assertEquals("independent", graph.getNode("B")?.get("description"))
+                assertEquals("A", graph.getNode("A")?.get("entity_id"))
+            }
+        }
+
+    @Test
     fun `purge protects new manual entity and relation descriptions`() =
         runBlocking<Unit> {
             val chat = mockk<ChatModel>()
@@ -147,6 +192,8 @@ class GraphRegistrationTest {
                 failRename.set(false)
                 assertEquals(200, post("entity/edit", rename).statusCode())
                 assertNull(graph.getNode("S"))
+                assertEquals("R", graph.getNode("R")?.get("entity_id"))
+                assertEquals("rename", graph.getNode("R")?.get("description"))
 
                 val merge = """{"entities_to_change":["A","B"],"entity_to_change_into":"T"}"""
                 assertEquals(500, post("entities/merge", merge).statusCode())
@@ -156,6 +203,7 @@ class GraphRegistrationTest {
                 assertEquals(200, post("entities/merge", merge).statusCode())
                 assertNull(graph.getNode("B"))
                 assertEquals("merge edge", graph.getEdge("T", "C")?.get("description"))
+                assertEquals(200, post("entities/merge", merge).statusCode())
             }
         }
 

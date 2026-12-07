@@ -238,7 +238,7 @@ class GraphGenerationTest {
             val journal = mockk<BaseKVStorage>(relaxed = true)
             var row = mapOf<String, Any>("chunk_ids" to listOf("old", "hidden"))
             var pending: Map<String, Any>? = null
-            var visible = "old"
+            var visible = mapOf("source_id" to "old")
             var fail = true
             coEvery { tracking.getById("edge") } answers { row }
             coEvery { tracking.upsert(any()) } answers {
@@ -250,13 +250,59 @@ class GraphGenerationTest {
             coEvery { journal.upsert(any()) } answers { pending = firstArg<Map<String, Map<String, Any>>>().getValue("edit") }
             coEvery { journal.delete(listOf("edit")) } answers { pending = null }
 
-            suspend fun edit() = tracking.updateSources("edge", visible, "new", journal, "edit") { visible = "new" }
+            suspend fun edit() {
+                val updated = (visible + ("source_id" to "new")).toMutableMap()
+                tracking.updateSources("edge", visible, updated, journal, "edit") { visible = updated.toMap() }
+            }
             assertFailsWith<IllegalStateException> { edit() }
-            assertEquals("new", visible)
+            assertEquals("new", visible["source_id"])
             fail = false
             edit()
             assertEquals(listOf("hidden", "new"), row["chunk_ids"])
             assertNull(pending)
+        }
+
+    @Test
+    fun `unpublished source edit cannot affect a later projection`() =
+        runBlocking {
+            val tracking = mockk<BaseKVStorage>(relaxed = true)
+            val journal = mockk<BaseKVStorage>(relaxed = true)
+            var tracked = listOf("original", "hidden")
+            var pending: Map<String, Any>? = null
+            coEvery { tracking.getById("edge") } answers { mapOf("chunk_ids" to tracked) }
+            coEvery { tracking.upsert(any()) } answers {
+                @Suppress("UNCHECKED_CAST")
+                tracked = firstArg<Map<String, Map<String, Any>>>().getValue("edge")["chunk_ids"] as List<String>
+            }
+            coEvery { journal.getById("edit") } answers { pending }
+            coEvery { journal.upsert(any()) } answers { pending = firstArg<Map<String, Map<String, Any>>>().getValue("edit") }
+
+            val original = mapOf("source_id" to "original")
+            val unpublished = mutableMapOf("source_id" to "unpublished")
+            assertFailsWith<IllegalStateException> {
+                tracking.updateSources("edge", original, unpublished, journal, "edit") { error("graph unavailable") }
+            }
+            assertEquals(listOf("original", "hidden"), tracked)
+
+            tracked = tracked + "ingested"
+            val ingested = mapOf("source_id" to "ingested")
+            tracking.updateSources("edge", ingested, ingested.toMutableMap(), journal, "edit") {}
+            assertEquals(listOf("original", "hidden", "ingested"), tracked)
+        }
+
+    @Test
+    fun `relations sharing a staged endpoint only index its unchanged projection once`() =
+        runBlocking {
+            val graph = InMemoryGraphStorage("test", "test", embeddingFunc = mockk())
+            val entities = mockk<BaseVectorStorage>(relaxed = true)
+            val relations = mockk<BaseVectorStorage>(relaxed = true)
+            val nodes = mapOf("Hub" to listOf(EntityExtractionResult("Hub", "concept", "Hub entity", "chunk")))
+            val edges =
+                listOf("B", "C", "D").associate { endpoint ->
+                    relationKey("Hub", endpoint) to listOf(RelationExtractionResult("Hub", endpoint, "link", "link", 1.0, "chunk"))
+                }
+            mergeNodesAndEdges(nodes, edges, graph, entities, relations)
+            coVerify(exactly = 1) { entities.upsert(match { entityVectorId("Hub") in it }) }
         }
 
     @Test

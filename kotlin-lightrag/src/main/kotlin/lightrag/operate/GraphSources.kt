@@ -2,6 +2,7 @@ package lightrag.operate
 
 import lightrag.core.Constants
 import lightrag.core.types.BaseKVStorage
+import java.util.UUID
 
 class GraphSourceLimits(
     config: Map<String, Any?> = emptyMap(),
@@ -85,29 +86,69 @@ internal fun Map<String, String>?.hasManualContribution(): Boolean =
 
 internal fun String?.realGraphSources(): List<String> = graphSources().filter(::isEvidence)
 
+private const val SOURCE_EDIT = "_lightrag_source_edit"
+internal const val SOURCE_EDIT_ADDITIONS = "_lightrag_source_edit_additions"
+
+internal suspend fun BaseKVStorage?.trackedSourcesForRecord(
+    key: String,
+    record: Map<String, *>?,
+    fallback: String? = record?.get("source_id") as? String,
+): List<String> {
+    val visible = (record?.get("source_id") as? String).realGraphSources().toSet()
+    val additions = (record?.get(SOURCE_EDIT_ADDITIONS) as? String).realGraphSources().filter { it in visible }
+    return (trackedSources(key, fallback) + additions).distinct()
+}
+
 internal suspend fun BaseKVStorage.updateSources(
     key: String,
-    old: String?,
-    updated: String?,
+    old: Map<String, String>,
+    updated: MutableMap<String, String>,
     journal: BaseKVStorage,
     checkpoint: String,
     writeGraph: suspend () -> Unit,
 ) {
-    val previous = trackedSources(key, old)
-    val oldIds = old.realGraphSources().toSet()
-    val newIds = updated.realGraphSources().toSet()
-    val pending = (journal.getById(checkpoint)?.get("retiring_chunk_ids") as? List<*>)?.filterIsInstance<String>().orEmpty()
-    val retired = (pending + (oldIds - newIds)).toSet() - newIds
-    val enlarged = (previous + newIds).distinct()
-    if (retired.isNotEmpty() || pending.isNotEmpty()) {
-        // The graph projection cannot recover a retirement after the graph commits.
-        journal.upsert(mapOf(checkpoint to mapOf("retiring_chunk_ids" to retired.toList())))
+    val oldIds = old["source_id"].realGraphSources()
+    val newIds = updated["source_id"].realGraphSources()
+    val previous = trackedSourcesForRecord(key, old)
+    val pending = journal.getById(checkpoint)
+    val pendingRetired =
+        if (pending?.get("publication") != null && pending["publication"] == old[SOURCE_EDIT] &&
+            pending["projection"] == old["source_id"].orEmpty()
+        ) {
+            val reapplied = old["applied_source_ids"].realGraphSources().toSet()
+            (pending["retiring_chunk_ids"] as? List<*>)?.filterIsInstance<String>().orEmpty() - reapplied
+        } else {
+            emptyList()
+        }
+    val retired = (pendingRetired + (oldIds - newIds.toSet())).toSet() - newIds.toSet()
+    val additions = newIds - previous.toSet()
+    val publication = UUID.randomUUID().toString()
+    updated[SOURCE_EDIT] = publication
+    // Only a published graph record exposes additions. Ingestion carries them
+    // forward if the authoritative tracking write is interrupted.
+    updated[SOURCE_EDIT_ADDITIONS] =
+        (old[SOURCE_EDIT_ADDITIONS].realGraphSources() + additions)
+            .distinct()
+            .filterNot { it in retired }
+            .joinToString(Constants.GRAPH_FIELD_SEP)
+    if (retired.isNotEmpty() || pending != null) {
+        journal.upsert(
+            mapOf(
+                checkpoint to
+                    mapOf(
+                        "publication" to publication,
+                        "projection" to updated["source_id"].orEmpty(),
+                        "retiring_chunk_ids" to retired.toList(),
+                    ),
+            ),
+        )
         journal.indexDoneCallback()
     }
-    if (enlarged != previous || retired.isNotEmpty() || newIds.isNotEmpty()) writeSources(key, enlarged)
     writeGraph()
-    if (retired.isNotEmpty() || pending.isNotEmpty()) {
-        writeSources(key, enlarged.filterNot { it in retired })
+    if (additions.isNotEmpty() || retired.isNotEmpty() || newIds.isNotEmpty()) {
+        writeSources(key, (previous + newIds).distinct().filterNot { it in retired })
+    }
+    if (retired.isNotEmpty() || pending != null) {
         journal.delete(listOf(checkpoint))
         journal.indexDoneCallback()
     }

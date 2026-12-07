@@ -116,8 +116,17 @@ class Neo4jStorageIntegrationTest {
                     session
                         .run(
                             "CREATE (:base:_base {entity_id: 'LegacyAlpha', entity_type: '_base'}), " +
-                                "(:_base:Concept {entity_id: 'LegacyBeta', entity_type: 'Concept'})",
+                                "(:_base {entity_id: 'LegacyBeta', entity_type: 'Concept'})",
                         ).consume()
+                }
+            }
+            assertFailsWith<IllegalStateException> {
+                withStorage(Neo4jGraphStorage("chunk_entity_relation_graph", config, embedding, "_base")) {}
+            }
+            // An operator has verified that LegacyAlpha belongs to base.
+            GraphDatabase.driver(neo4j.boltUrl, AuthTokens.basic("neo4j", neo4j.adminPassword)).use { driver ->
+                driver.session().use { session ->
+                    session.run("MATCH (n:base {entity_id: 'LegacyAlpha'}) REMOVE n:_base").consume()
                 }
             }
             withStorage(Neo4jGraphStorage("chunk_entity_relation_graph", config, embedding, "base")) { base ->
