@@ -21,38 +21,48 @@ internal class GraphMergeText(
         name: String,
         fragments: List<String>,
     ): String {
-        val joined = fragments.joinToString(Constants.GRAPH_FIELD_SEP)
-        val chat = model ?: return joined
-        if (fragments.size < 2 || (fragments.size < threshold && tokenizer(joined).size <= maxDescriptionTokens)) {
-            return joined
-        }
+        val chat = model ?: return fragments.joinToString(Constants.GRAPH_FIELD_SEP)
+
+        fun summarize(descriptions: List<String>): String =
+            chat.chat(render(type, name, descriptions)).trim().ifBlank { descriptions.joinToString(Constants.GRAPH_FIELD_SEP) }
 
         var descriptions = fragments
-        while (true) {
-            val prompt = render(type, name, descriptions)
-            if (tokenizer(prompt).size <= contextSize) return chat.chat(prompt).trim().ifBlank { joined }
-
-            val batches = mutableListOf<MutableList<String>>()
-            for (description in descriptions) {
-                val previous = batches.lastOrNull()
-                if (previous != null && tokenizer(render(type, name, previous + description)).size <= contextSize) {
-                    previous.add(description)
+        while (descriptions.size > 1) {
+            val counts = descriptions.map { tokenizer(it).size }
+            val total = counts.sum()
+            if (total <= contextSize || descriptions.size <= 2) {
+                return if (descriptions.size < threshold && total < maxDescriptionTokens) {
+                    descriptions.joinToString(Constants.GRAPH_FIELD_SEP)
                 } else {
-                    batches.add(mutableListOf(description))
+                    summarize(descriptions)
                 }
             }
 
-            // An oversized single fragment cannot be reduced without dropping context.
-            if (batches.size == descriptions.size) return joined
-            descriptions =
-                batches.map { batch ->
+            val batches = mutableListOf<List<String>>()
+            var batch = mutableListOf<String>()
+            var batchTokens = 0
+            for ((index, description) in descriptions.withIndex()) {
+                val tokens = counts[index]
+                if (batch.isNotEmpty() && batchTokens + tokens > contextSize) {
                     if (batch.size == 1) {
-                        batch.single()
-                    } else {
-                        chat.chat(render(type, name, batch)).trim().ifBlank { batch.joinToString(Constants.GRAPH_FIELD_SEP) }
+                        // Pair oversized fragments so every reduction makes progress.
+                        batch.add(description)
+                        batches.add(batch)
+                        batch = mutableListOf()
+                        batchTokens = 0
+                        continue
                     }
+                    batches.add(batch)
+                    batch = mutableListOf()
+                    batchTokens = 0
                 }
+                batch.add(description)
+                batchTokens += tokens
+            }
+            if (batch.isNotEmpty()) batches.add(batch)
+            descriptions = batches.map { if (it.size == 1) it.single() else summarize(it) }
         }
+        return descriptions.singleOrNull().orEmpty()
     }
 
     private val embeddingLimit = (config["embedding_token_limit"] as? Number)?.toInt() ?: 0
@@ -84,5 +94,17 @@ internal class GraphMergeText(
             .replace("{summary_length}", length.toString())
             .replace("{language}", language)
             .replace("{description_name}", name)
-            .replace("{description_list}", fragments.joinToString("\n") { Json.encodeToString(mapOf("description" to it)) })
+            .replace("{description_list}", summaryLines(fragments))
+
+    private fun summaryLines(fragments: List<String>): String {
+        val lines = mutableListOf<String>()
+        var tokens = 0
+        for (fragment in fragments) {
+            val line = "{\"Description\": ${Json.encodeToString(fragment)}}"
+            tokens += tokenizer(if (lines.isEmpty()) line else "\n$line").size
+            if (tokens > contextSize) break
+            lines.add(line)
+        }
+        return lines.joinToString("\n")
+    }
 }

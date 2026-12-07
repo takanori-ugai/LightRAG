@@ -25,6 +25,7 @@ import lightrag.kg.neo4j.Neo4jEmbeddingStoreVectorStorage
 import lightrag.kg.neo4j.Neo4jGraphStorage
 import lightrag.kg.neo4j.Neo4jKVStorage
 import lightrag.kg.neo4j.Neo4jVectorStorage
+import lightrag.operate.GraphSourceLimits
 import java.io.File
 
 /**
@@ -90,6 +91,9 @@ class StorageManager(
     val textChunks: BaseKVStorage = textChunksStorageOverride ?: createKv("text_chunks")
     val fullEntities: BaseKVStorage = fullEntitiesStorageOverride ?: createKv("full_entities")
     val fullRelations: BaseKVStorage = fullRelationsStorageOverride ?: createKv("full_relations")
+    internal val entityChunks: BaseKVStorage = createKv("entity_chunks")
+    internal val relationChunks: BaseKVStorage = createKv("relation_chunks")
+    internal val sourceLimits = GraphSourceLimits(globalConfig)
     val llmCache: BaseKVStorage? = cacheOverride ?: if (enableLlmCache) createKv("llm_response_cache") else null
 
     private fun createVectorStorage(
@@ -245,6 +249,8 @@ class StorageManager(
             textChunks,
             fullEntities,
             fullRelations,
+            entityChunks,
+            relationChunks,
             chunkEntityRelationGraph,
             chunksVdb,
             entitiesVdb,
@@ -329,6 +335,8 @@ class StorageManager(
                 "text_chunks" to textChunks.drop(),
                 "full_entities" to fullEntities.drop(),
                 "full_relations" to fullRelations.drop(),
+                "entity_chunks" to entityChunks.drop(),
+                "relation_chunks" to relationChunks.drop(),
                 "graph" to chunkEntityRelationGraph.drop(),
                 "chunks_vdb" to chunksVdb.drop(),
                 "entities_vdb" to entitiesVdb.drop(),

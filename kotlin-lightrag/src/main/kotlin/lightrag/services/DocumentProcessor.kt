@@ -75,13 +75,19 @@ class DocumentProcessor(
             storageManager.docStatusStorage.indexDoneCallback()
             val content = fetchContentOrFail(docId, doc) ?: return
             val chunks = chunkDocument(content, chunkTokenSize, chunkOverlapTokenSize)
-            val chunksData = buildChunksData(chunks, docId, status.filePath)
             checkNotNull(doc)
             // Reuse the write-ahead contribution records on retry. Re-extraction could
             // omit an object from an earlier partial graph write.
-            val previous = doc.manifest()
-            val manifest = previous?.takeIf { it.chunks.isNotEmpty() } ?: DocumentManifest(chunksData.keys.toList())
-            check(manifest.chunks == chunksData.keys.toList()) { "Chunk configuration changed for $docId" }
+            val previous = doc.manifest() ?: DocumentManifest(emptyList())
+            val chunksData = buildChunksData(chunks, docId, status.filePath, previous.positionalChunkIds)
+            val hashes = if (previous.positionalChunkIds) chunkHashes(chunksData) else emptyList()
+            val manifest =
+                if (previous.chunks.isEmpty() && !previous.extractionComplete) {
+                    previous.copy(chunks = chunksData.keys.toList(), chunkHashes = hashes)
+                } else {
+                    previous
+                }
+            validateChunkLayout(docId, manifest, chunksData)
             storageManager.writeManifest(docId, doc, manifest)
             persistChunks(chunksData, status)
             storageManager.textChunks.indexDoneCallback()
@@ -96,6 +102,10 @@ class DocumentProcessor(
                         storageManager.writeManifest(docId, doc, it)
                     }
                 }
+            storageManager.writeRecoveryAnchors(docId, extracted)
+            if (extracted.graphMutationStarted != true) {
+                storageManager.writeManifest(docId, doc, extracted.copy(graphMutationStarted = true))
+            }
             mergeExtractedEntities(extracted)
             storageManager.persist()
             storageManager.docStatusStorage.upsert(mapOf(docId to mapOf("status" to DocStatus.PROCESSED.value)))
@@ -164,10 +174,16 @@ class DocumentProcessor(
         chunks: List<ChunkingResult>,
         docId: String,
         filePath: String,
+        positionalIds: Boolean,
     ): MutableMap<String, Map<String, Any>> {
         val chunksData = mutableMapOf<String, Map<String, Any>>()
         chunks.forEach { chunk ->
-            val chunkId = computeMd5("$docId:${chunk.chunkOrderIndex}:${chunk.content}")
+            val chunkId =
+                if (positionalIds) {
+                    "$docId-chunk-${chunk.chunkOrderIndex.toString().padStart(3, '0')}"
+                } else {
+                    computeMd5("$docId:${chunk.chunkOrderIndex}:${chunk.content}")
+                }
             chunksData[chunkId] =
                 mapOf(
                     "content" to chunk.content,
@@ -209,10 +225,20 @@ class DocumentProcessor(
                 globalConfig["chunk_token_size"] as? Int ?: DEFAULT_CHUNK_TOKEN_SIZE,
                 globalConfig["chunk_overlap_token_size"] as? Int ?: DEFAULT_CHUNK_OVERLAP_TOKEN_SIZE,
             )
-        check(manifest.chunks == buildChunksData(chunks, docId, "").keys.toList()) {
-            "Chunk configuration changed for $docId"
-        }
+        validateChunkLayout(docId, manifest, buildChunksData(chunks, docId, "", manifest.positionalChunkIds))
     }
+
+    private fun validateChunkLayout(
+        docId: String,
+        manifest: DocumentManifest,
+        chunks: Map<String, Map<String, Any>>,
+    ) {
+        val hashesMatch = !manifest.positionalChunkIds || manifest.chunkHashes == chunkHashes(chunks)
+        check(manifest.chunks == chunks.keys.toList() && hashesMatch) { "Chunk configuration changed for $docId" }
+    }
+
+    private fun chunkHashes(chunks: Map<String, Map<String, Any>>): List<String> =
+        chunks.values.map { computeMd5(it.getValue("content") as String) }
 
     private suspend fun mergeExtractedEntities(manifest: DocumentManifest) {
         val mergeText = GraphMergeText(globalConfig, tokenizer)
@@ -222,8 +248,9 @@ class DocumentProcessor(
             knowledgeGraphInst = storageManager.chunkEntityRelationGraph,
             entitiesVdb = storageManager.entitiesVdb,
             relationshipsVdb = storageManager.relationshipsVdb,
-            fullEntities = storageManager.fullEntities,
-            fullRelations = storageManager.fullRelations,
+            entityChunks = storageManager.entityChunks,
+            relationChunks = storageManager.relationChunks,
+            sourceLimits = storageManager.sourceLimits,
             describe = mergeText::describe,
             embeddingContent = mergeText::forEmbedding,
         )

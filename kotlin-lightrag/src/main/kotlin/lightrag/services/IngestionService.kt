@@ -163,7 +163,9 @@ class IngestionService(
         val fullDocsData =
             uniqueNewDocIds.associateWith { docId ->
                 val (content, path) = uniqueContent[docId]!!
-                mapOf("content" to content, "file_path" to path).withManifest(DocumentManifest(emptyList()))
+                mapOf("content" to content, "file_path" to path).withManifest(
+                    DocumentManifest(emptyList(), graphMutationStarted = false, positionalChunkIds = true),
+                )
             }
         storageManager.fullDocs.upsert(fullDocsData)
         storageManager.fullDocs.indexDoneCallback()

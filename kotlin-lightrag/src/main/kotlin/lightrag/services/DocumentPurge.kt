@@ -6,9 +6,14 @@ import lightrag.core.Constants
 import lightrag.operate.EntityExtractionResult
 import lightrag.operate.GraphMergeText
 import lightrag.operate.RelationExtractionResult
-import lightrag.operate.deleteLegacyRelationIndex
+import lightrag.operate.deleteRelationVectors
+import lightrag.operate.entityVectorId
+import lightrag.operate.graphSources
+import lightrag.operate.hasManualContribution
 import lightrag.operate.mergeNodesAndEdges
 import lightrag.operate.relationKey
+import lightrag.operate.trackedSources
+import lightrag.operate.writeSources
 import lightrag.utils.computeMd5
 
 private const val MANIFEST = "document_contributions"
@@ -20,6 +25,9 @@ internal data class DocumentManifest(
     val edges: Map<String, List<RelationExtractionResult>> = emptyMap(),
     val graphPurged: Boolean = false,
     val extractionComplete: Boolean = false,
+    val graphMutationStarted: Boolean? = null,
+    val positionalChunkIds: Boolean = false,
+    val chunkHashes: List<String> = emptyList(),
 )
 
 internal fun Map<String, Any>.withManifest(manifest: DocumentManifest): Map<String, Any> =
@@ -51,6 +59,46 @@ internal fun Map<String, Any>.manifest(): DocumentManifest? =
         )
     }
 
+private fun DocumentManifest.relationPairs(): List<List<String>> =
+    edges.values
+        .map { entries ->
+            val edge = entries.first()
+            listOf(edge.srcId, edge.tgtId).sorted()
+        }.sortedWith(compareBy({ it[0] }, { it[1] }))
+
+private fun DocumentManifest.entityNames(): Set<String> = nodes.keys + relationPairs().flatten()
+
+internal suspend fun StorageManager.writeRecoveryAnchors(
+    docId: String,
+    manifest: DocumentManifest,
+) {
+    val entities = manifest.entityNames().sorted()
+    val relations = manifest.relationPairs()
+    fullEntities.upsert(mapOf(docId to mapOf("entity_names" to entities, "count" to entities.size)))
+    fullRelations.upsert(mapOf(docId to mapOf("relation_pairs" to relations, "count" to relations.size)))
+    // Partial anchors can outlive a failed commit. The already durable manifest
+    // still names the whole attempt, and retry rewrites both anchors.
+    fullEntities.indexDoneCallback()
+    fullRelations.indexDoneCallback()
+}
+
+private suspend fun StorageManager.recoveryCandidates(
+    docId: String,
+    manifest: DocumentManifest,
+): Set<String> {
+    val names = fullEntities.getById(docId)?.get("entity_names")
+    val pairs = fullRelations.getById(docId)?.get("relation_pairs")
+    val expectedNames = manifest.entityNames()
+    if ((names != null && (names as? List<*>)?.toSet() != expectedNames) ||
+        (pairs != null && pairs != manifest.relationPairs())
+    ) {
+        throw MissingContributionException("Recovery anchors disagree with the contribution manifest for $docId")
+    }
+    // Legacy documents and interrupted anchor writes have the same candidates
+    // in the write-ahead manifest, including the implicit relation endpoints.
+    return expectedNames
+}
+
 internal suspend fun StorageManager.purgeDocument(
     docId: String,
     summary: GraphMergeText? = null,
@@ -64,15 +112,11 @@ internal suspend fun StorageManager.purgeDocument(
 
     if (!manifest.graphPurged) {
         try {
-            purgeGraph(manifest, summary)
+            val candidates = recoveryCandidates(docId, manifest)
+            if (manifest.graphMutationStarted != false) purgeGraph(manifest, candidates, summary)
         } catch (e: MissingContributionException) {
             return mapOf("status" to "conflict", "doc_id" to docId, "message" to e.message.orEmpty())
         }
-        chunkEntityRelationGraph.indexDoneCallback()
-        entitiesVdb.indexDoneCallback()
-        relationshipsVdb.indexDoneCallback()
-        fullEntities.indexDoneCallback()
-        fullRelations.indexDoneCallback()
         // Keep the manifest until chunk and status removal are durable. A retry can
         // skip graph reconstruction once this marker is durable.
         writeManifest(docId, doc, manifest.copy(graphPurged = true))
@@ -81,6 +125,10 @@ internal suspend fun StorageManager.purgeDocument(
     chunksVdb.indexDoneCallback()
     textChunks.delete(manifest.chunks)
     textChunks.indexDoneCallback()
+    fullEntities.delete(listOf(docId))
+    fullRelations.delete(listOf(docId))
+    fullEntities.indexDoneCallback()
+    fullRelations.indexDoneCallback()
     docStatusStorage.delete(listOf(docId))
     docStatusStorage.indexDoneCallback()
     try {
@@ -110,6 +158,7 @@ private class MissingContributionException(
 
 private suspend fun StorageManager.purgeGraph(
     manifest: DocumentManifest,
+    candidateEntities: Set<String>,
     summary: GraphMergeText?,
 ) {
     val graph = chunkEntityRelationGraph
@@ -127,54 +176,73 @@ private suspend fun StorageManager.purgeGraph(
         }
 
     // Admin rename/merge can move graph records without updating older manifests.
-    // Refuse such a purge before removing any carrier.
-    if (removedIds.isNotEmpty()) {
-        val nodeMoved =
-            graph.getAllNodes().any { node ->
-                node.realSources().any { it in removedIds } && (node["entity_id"] ?: node["id"]) !in manifest.nodes
-            }
-        val edgeMoved =
-            graph.getAllEdges().any { edge ->
-                val endpoints = listOf(edge["source"], edge["target"]).filterIsInstance<String>()
-                edge.realSources().any { it in removedIds } &&
-                    (endpoints.size != 2 || relationKey(endpoints[0], endpoints[1]) !in manifest.edges)
-            }
-        if (nodeMoved || edgeMoved) throw MissingContributionException("Graph contributions changed since ingestion")
-    }
-
-    // Resolve all surviving evidence before the first graph mutation.
-    val survivingNodes = mutableMapOf<String, List<EntityExtractionResult>>()
-    val obsoleteNodes = mutableListOf<String>()
-    for (name in manifest.nodes.keys) {
-        val node = graph.getNode(name)
-        val sources = node.realSources()
-        refuseUnrecoverableManualContribution(node, sources, removedIds)
-        val remaining = sources.filterNot { it in removedIds }
-        if (remaining.isEmpty()) {
-            if (node == null || sources.any { it in removedIds } || node["purge_placeholder"] == "true") obsoleteNodes.add(name)
-        } else {
-            survivingNodes[name] =
-                remaining.flatMap { id ->
-                    owner(id).nodes[name].orEmpty().filter { it.sourceId == id }.ifEmpty {
-                        throw MissingContributionException("Missing entity contribution for $name in chunk $id")
-                    }
-                }
+    // Check authoritative tracking as well as the graph projection before deleting carriers.
+    for (node in graph.getAllNodes()) {
+        val name = (node["entity_id"] ?: node["id"]) as? String ?: continue
+        if (name !in candidateEntities && entityChunks.trackedSources(name, node["source_id"] as? String).any { it in removedIds }) {
+            throw MissingContributionException("Graph contributions changed since ingestion")
         }
     }
+    for (edge in graph.getAllEdges()) {
+        val src = edge["source"] as? String ?: continue
+        val tgt = edge["target"] as? String ?: continue
+        val key = relationKey(src, tgt)
+        if (key !in manifest.edges && relationChunks.trackedSources(key, edge["source_id"] as? String).any { it in removedIds }) {
+            throw MissingContributionException("Graph contributions changed since ingestion")
+        }
+    }
+
+    // Resolve surviving contributions before mutating any graph records.
+    val survivingNodes = mutableMapOf<String, List<EntityExtractionResult>>()
     val survivingEdges = mutableMapOf<String, List<RelationExtractionResult>>()
-    val obsoleteEdges = mutableListOf<Pair<String, Pair<String, String>>>()
+    val obsoleteNodes = mutableListOf<String>()
+    val obsoleteEdges = mutableListOf<Pair<String, String>>()
+    val nodeSources = mutableMapOf<String, List<String>>()
+    val edgeSources = mutableMapOf<String, List<String>>()
+    for (name in candidateEntities) {
+        val node = graph.getNode(name)
+        val sources = entityChunks.trackedSources(name, node?.get("source_id"))
+        refuseUnrecoverableManualContribution(node, sources, removedIds)
+        val remaining = sources.filterNot { it in removedIds }
+        if (sources.none { it in removedIds } && node?.get("source_id").graphSources().none { it in removedIds }) continue
+        nodeSources[name] = remaining
+        if (remaining.isEmpty()) {
+            obsoleteNodes.add(name)
+            continue
+        }
+        val explicit = mutableListOf<EntityExtractionResult>()
+        val endpoints = mutableListOf<EntityExtractionResult>()
+        for (id in sourceLimits.visible(remaining, relation = false).ifEmpty { remaining.take(1) }) {
+            val contribution = owner(id)
+            val nodes = contribution.nodes[name].orEmpty().filter { it.sourceId == id }
+            if (nodes.isNotEmpty()) {
+                explicit.addAll(nodes)
+                continue
+            }
+            val edge =
+                contribution.edges.values
+                    .asSequence()
+                    .flatten()
+                    .firstOrNull { it.sourceId == id && (it.srcId == name || it.tgtId == name) }
+                    ?: throw MissingContributionException("Missing entity contribution for $name in chunk $id")
+            endpoints.add(EntityExtractionResult(name, "UNKNOWN", edge.description, id, edge.filePath, edge.timestamp))
+        }
+        survivingNodes[name] = explicit.ifEmpty { endpoints }
+    }
     for ((key, entries) in manifest.edges) {
         val first = entries.first()
         val (src, tgt) = listOf(first.srcId, first.tgtId).sorted()
         val edge = graph.getEdge(src, tgt)
-        val sources = edge.realSources()
+        val sources = relationChunks.trackedSources(key, edge?.get("source_id"))
         refuseUnrecoverableManualContribution(edge, sources, removedIds)
+        if (sources.none { it in removedIds } && edge?.get("source_id").graphSources().none { it in removedIds }) continue
         val remaining = sources.filterNot { it in removedIds }
+        edgeSources[key] = remaining
         if (remaining.isEmpty()) {
-            if (edge == null || edge.realSources().any { it in removedIds }) obsoleteEdges.add(key to (src to tgt))
+            obsoleteEdges.add(src to tgt)
         } else {
             survivingEdges[key] =
-                remaining.flatMap { id ->
+                sourceLimits.visible(remaining, relation = true).ifEmpty { remaining.take(1) }.flatMap { id ->
                     owner(id).edges[key].orEmpty().filter { it.sourceId == id }.ifEmpty {
                         throw MissingContributionException("Missing relation contribution for $key in chunk $id")
                     }
@@ -188,30 +256,25 @@ private suspend fun StorageManager.purgeGraph(
         graph,
         entitiesVdb,
         relationshipsVdb,
-        fullEntities,
-        fullRelations,
         mergeExisting = false,
         describe = { type, name, fragments ->
             summary?.describe(type, name, fragments) ?: fragments.joinToString(Constants.GRAPH_FIELD_SEP)
         },
         embeddingContent = { summary?.forEmbedding(it) ?: it },
+        sourceLimits = sourceLimits,
+        rebuiltEntitySources = nodeSources,
+        rebuiltRelationSources = edgeSources,
     )
-    for ((key, pair) in obsoleteEdges) {
-        deleteLegacyRelationIndex(pair.first, pair.second, relationshipsVdb, fullRelations)
-        relationshipsVdb.delete(listOf(computeMd5(key)))
-        fullRelations.delete(listOf(key))
-        graph.removeEdges(listOf(pair))
+    for ((src, tgt) in obsoleteEdges) {
+        relationshipsVdb.deleteRelationVectors(src, tgt)
+        graph.removeEdges(listOf(src to tgt))
     }
     for (name in obsoleteNodes) {
+        entitiesVdb.delete(listOf(entityVectorId(name), computeMd5(name)))
         if (graph.getNodeEdges(name).orEmpty().isEmpty()) {
-            entitiesVdb.delete(listOf(computeMd5(name)))
-            fullEntities.delete(listOf(name))
             graph.deleteNode(name)
         } else {
-            // A surviving relation still needs the vertex. Remove the deleted
-            // entity description and its embedding while keeping the endpoint.
-            entitiesVdb.delete(listOf(computeMd5(name)))
-            fullEntities.delete(listOf(name))
+            // A surviving relation still needs the vertex.
             graph.upsertNode(
                 name,
                 mapOf(
@@ -224,23 +287,22 @@ private suspend fun StorageManager.purgeGraph(
             )
         }
     }
-}
 
-private fun Map<String, Any>?.realSources(): List<String> =
-    (this?.get("source_id") as? String)
-        .orEmpty()
-        .split(Constants.GRAPH_FIELD_SEP)
-        .filter { it.isNotEmpty() && it != "manual_creation" && it != "UNKNOWN" }
-        .distinct()
+    // Retain the old attribution until the graph and vector changes commit.
+    // If they fail or the process exits, a retry can still account for every removed source.
+    graph.indexDoneCallback()
+    entitiesVdb.indexDoneCallback()
+    relationshipsVdb.indexDoneCallback()
+    for ((key, ids) in edgeSources) relationChunks.writeSources(key, ids)
+    for ((name, ids) in nodeSources) entityChunks.writeSources(name, ids)
+}
 
 private fun refuseUnrecoverableManualContribution(
     record: Map<String, String>?,
     sources: List<String>,
     removedIds: Set<String>,
 ) {
-    if (sources.any { it in removedIds } &&
-        "manual_creation" in record?.get("source_id").orEmpty().split(Constants.GRAPH_FIELD_SEP)
-    ) {
+    if (sources.any { it in removedIds } && record.hasManualContribution()) {
         throw MissingContributionException("Cannot reconstruct the manual contribution from the document manifest")
     }
 }

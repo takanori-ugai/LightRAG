@@ -11,12 +11,16 @@ import io.mockk.every
 import io.mockk.mockk
 import io.mockk.verify
 import kotlinx.coroutines.runBlocking
+import lightrag.TestEmbeddings
 import lightrag.core.Constants
 import lightrag.core.types.BaseVectorStorage
 import lightrag.kg.memory.InMemoryGraphStorage
+import lightrag.kg.memory.InMemoryVectorStorage
+import lightrag.utils.computeMd5
 import org.junit.Test
 import kotlin.test.assertEquals
 import kotlin.test.assertNotNull
+import kotlin.test.assertNull
 import kotlin.test.assertTrue
 
 class GraphGenerationTest {
@@ -26,6 +30,28 @@ class GraphGenerationTest {
         kotlin.test.assertEquals(relationKey("A", "B#C"), relationKey("B#C", "A"))
         kotlin.test.assertEquals("A#B", relationKey("B", "A"))
     }
+
+    @Test
+    fun `Python vector IDs preserve both relations when concatenated names collide`() =
+        runBlocking {
+            val graph = InMemoryGraphStorage("graph", "test", embeddingFunc = mockk())
+            val vectors = InMemoryVectorStorage("relations", "test", embeddingFunc = TestEmbeddings.mockEmbeddingModel())
+            val entities = mockk<BaseVectorStorage>(relaxed = true)
+            val edges =
+                listOf(
+                    RelationExtractionResult("A", "BC", "first edge", "link", 1.0, "first"),
+                    RelationExtractionResult("AB", "C", "second edge", "link", 1.0, "second"),
+                ).groupBy { relationKey(it.srcId, it.tgtId) }
+            mergeNodesAndEdges(emptyMap(), edges, graph, entities, vectors)
+            val first = "rel-${computeMd5("ABC")}"
+            val second = vectors.relationVectorId("AB", "C")
+            assertEquals("A", vectors.getById(first)?.get("src_id"))
+            assertEquals("AB", vectors.getById(second)?.get("src_id"))
+
+            vectors.deleteRelationVectors("AB", "C")
+            assertNull(vectors.getById(second))
+            assertEquals("A", vectors.getById(first)?.get("src_id"))
+        }
 
     @Test
     fun `normalizes model names and types before matching endpoints and discards invalid rows`() {
@@ -48,10 +74,9 @@ class GraphGenerationTest {
                 "chunk",
                 "source.txt",
             )
-        assertEquals(setOf("ACME", "Device"), nodes.keys)
+        assertEquals(setOf("ACME"), nodes.keys)
         assertEquals("businessorganization", nodes.getValue("ACME").single().entityType)
         assertEquals("Makes tools", nodes.getValue("ACME").single().description)
-        assertEquals("UNKNOWN", nodes.getValue("Device").single().entityType)
         val edge = edges.getValue("ACME#Device").single()
         assertEquals("supply,production", edge.keywords)
         assertEquals("source.txt", edge.filePath)
@@ -90,6 +115,50 @@ class GraphGenerationTest {
         }
 
     @Test
+    fun `gleaning sends the raw reply and compares the first candidate for each directed key`() =
+        runBlocking {
+            val chat = mockk<ChatModel>()
+            val first =
+                """
+                ```json
+                {"entities":[{"name":"A","type":"concept","description":"first"},
+                             {"name":"A","type":"concept","description":"longer than any other candidate"}],
+                 "relations":[{"source":"A","target":"B","keywords":"ab","description":"initial direction"}]}
+                ```
+                """.trimIndent()
+            val second =
+                """
+                {"entities":[{"name":"A","type":"concept","description":"new first"}],
+                 "relations":[{"source":"B","target":"A","keywords":"ba","description":"reverse direction"}]}
+                """.trimIndent()
+            every { chat.chat(any<ChatRequest>()) } answers {
+                val history = firstArg<ChatRequest>().messages().filterIsInstance<AiMessage>()
+                val response = if (history.isEmpty()) first else second.also { assertEquals(first, history.single().text()) }
+                ChatResponse.builder().aiMessage(AiMessage(response)).build()
+            }
+
+            val (nodes, edges) = extractEntities(mapOf("c" to mapOf("content" to "A and B")), mapOf("llm_model_func" to chat))
+            assertEquals(listOf("new first"), nodes.getValue("A").map { it.description })
+            assertEquals(listOf("initial direction", "reverse direction"), edges.getValue("A#B").map { it.description })
+        }
+
+    @Test
+    fun `relations complete absent endpoints without replacing explicit descriptions`() =
+        runBlocking {
+            val graph = InMemoryGraphStorage("test", "test", embeddingFunc = mockk())
+            val vectors = mockk<BaseVectorStorage>(relaxed = true)
+            val nodes = mapOf("A" to listOf(EntityExtractionResult("A", "concept", "Explicit entity", "entity")))
+            val edges = mapOf("A#B" to listOf(RelationExtractionResult("A", "B", "A connects to B", "link", 1.0, "relation")))
+
+            assertNull(graph.getNode("B"))
+            mergeNodesAndEdges(nodes, edges, graph, vectors, vectors)
+            assertEquals("Explicit entity", graph.getNode("A")?.get("description"))
+            assertEquals("entity${Constants.GRAPH_FIELD_SEP}relation", graph.getNode("A")?.get("source_id"))
+            assertEquals("UNKNOWN", graph.getNode("B")?.get("entity_type"))
+            assertEquals("A connects to B", graph.getNode("B")?.get("description"))
+        }
+
+    @Test
     fun `new relation evidence adds to a stored boost and a retry adds nothing`() =
         runBlocking {
             val graph = InMemoryGraphStorage("test", "test", embeddingFunc = mockk())
@@ -104,7 +173,12 @@ class GraphGenerationTest {
             assertEquals("old${sep}new", updated["source_id"])
             assertEquals("old.txt${sep}new.txt", updated["file_path"])
             coVerify(exactly = 2) {
-                vectors.upsert(match { batch -> batch.values.single()["source_id"] == "old${sep}new" })
+                vectors.upsert(
+                    match { batch ->
+                        batch.values.single()["src_id"] == "A" &&
+                            batch.values.single()["source_id"] == "old${sep}new"
+                    },
+                )
             }
         }
 

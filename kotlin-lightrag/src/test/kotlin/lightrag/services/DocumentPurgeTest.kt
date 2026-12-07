@@ -6,11 +6,15 @@ import dev.langchain4j.model.chat.ChatModel
 import dev.langchain4j.model.chat.request.ChatRequest
 import dev.langchain4j.model.chat.response.ChatResponse
 import dev.langchain4j.model.output.Response
+import io.mockk.coEvery
 import io.mockk.every
 import io.mockk.mockk
+import io.mockk.spyk
+import io.mockk.verify
 import kotlinx.coroutines.runBlocking
 import lightrag.TestEmbeddings
 import lightrag.core.Constants
+import lightrag.kg.json.JsonKVStorage
 import lightrag.utils.computeMd5
 import org.junit.Rule
 import org.junit.Test
@@ -46,8 +50,8 @@ class DocumentPurgeTest {
             val graph = manager.chunkEntityRelationGraph
             val firstId = computeMd5("first document")
             val secondId = computeMd5("second document")
-            val firstChunk = computeMd5("$firstId:0:first document")
-            val secondChunk = computeMd5("$secondId:0:second document")
+            val firstChunk = "$firstId-chunk-000"
+            val secondChunk = "$secondId-chunk-000"
             val edge = assertNotNull(graph.getEdge("A", "B"))
             assertEquals("first${Constants.GRAPH_FIELD_SEP}second", edge["description"])
 
@@ -68,7 +72,7 @@ class DocumentPurgeTest {
             assertEquals("1.0", graph.getEdge("A", "B")?.get("weight"))
             assertTrue(
                 manager.relationshipsVdb
-                    .getById(computeMd5("A#B"))
+                    .getById("rel-${computeMd5("AB")}")
                     ?.get("content")
                     .toString()
                     .endsWith("second"),
@@ -77,7 +81,7 @@ class DocumentPurgeTest {
             assertEquals("success", manager.purgeDocument(secondId)["status"])
             assertNull(graph.getEdge("A", "B"))
             assertNull(graph.getNode("A"))
-            assertNull(manager.relationshipsVdb.getById(computeMd5("A#B")))
+            assertNull(manager.relationshipsVdb.getById("rel-${computeMd5("AB")}"))
             assertEquals("not_found", manager.purgeDocument(secondId)["status"])
         }
 
@@ -152,10 +156,121 @@ class DocumentPurgeTest {
                 service(config).rebuildDerivedStorageIfEmpty()
                 assertEquals("keep me", manager.graphStorage.getNode("Manual")?.get("description"))
                 val id = computeMd5("document evidence")
-                assertNotNull(manager.textChunks.getById(computeMd5("$id:0:document evidence")))
+                assertNotNull(manager.textChunks.getById("$id-chunk-000"))
             } finally {
                 manager.close(persistSnapshots = false)
             }
+        }
+
+    @Test
+    fun `both anchors commit before graph writes and retry reuses the persisted extraction`() =
+        runBlocking {
+            val root = directory.newFolder()
+            val model = mockk<ChatModel>()
+            every { model.chat(any<ChatRequest>()) } returns extraction("evidence")
+            val embedding = TestEmbeddings.mockEmbeddingModel()
+            val config = mapOf("llm_model_func" to model, "entity_extract_max_gleaning" to 0)
+            val relations = spyk(JsonKVStorage("full_relations", "default", mapOf("working_dir" to root.path), embedding))
+            val manager = StorageManager(root.path, embedding, fullRelationsStorageOverride = relations, globalConfig = config)
+            manager.initialize()
+            val service = IngestionService(manager, config, { it.map(Char::code) }, { it.map(Int::toChar).joinToString("") })
+            val id = computeMd5("document")
+            coEvery { relations.indexDoneCallback() } throws IllegalStateException("anchor unavailable")
+
+            assertFailsWith<IllegalStateException> { service.insert("document") }
+            assertNull(manager.graphStorage.getNode("A"))
+            assertEquals(
+                false,
+                manager.fullDocs
+                    .getById(id)
+                    ?.manifest()
+                    ?.graphMutationStarted,
+            )
+            assertEquals(listOf("A", "B"), manager.fullEntities.getById(id)?.get("entity_names"))
+
+            coEvery { relations.indexDoneCallback() } coAnswers { callOriginal() }
+            assertEquals(setOf(id), service.retryFailedDocuments(setOf(id)))
+            assertEquals(
+                true,
+                manager.fullDocs
+                    .getById(id)
+                    ?.manifest()
+                    ?.graphMutationStarted,
+            )
+            assertEquals(listOf(listOf("A", "B")), manager.fullRelations.getById(id)?.get("relation_pairs"))
+            assertNotNull(manager.graphStorage.getEdge("A", "B"))
+            verify(exactly = 1) { model.chat(any<ChatRequest>()) }
+        }
+
+    @Test
+    fun `KEEP saves hidden evidence and purge restores it to the graph projection`() =
+        runBlocking {
+            val root = directory.newFolder()
+            val model = mockk<ChatModel>()
+            every { model.chat(any<ChatRequest>()) } returnsMany listOf(extraction("first"), extraction("second"))
+            val config =
+                mapOf(
+                    "llm_model_func" to model,
+                    "entity_extract_max_gleaning" to 0,
+                    "max_source_ids_per_entity" to 1,
+                    "max_source_ids_per_relation" to 1,
+                )
+            val manager = StorageManager(root.path, TestEmbeddings.mockEmbeddingModel(), globalConfig = config)
+            manager.initialize()
+            val service = IngestionService(manager, config, { it.map(Char::code) }, { it.map(Int::toChar).joinToString("") })
+            service.insert("first")
+            service.insert("second")
+            val firstId = computeMd5("first")
+            val secondId = computeMd5("second")
+            val firstChunk = "$firstId-chunk-000"
+            val secondChunk = "$secondId-chunk-000"
+            assertEquals(listOf(firstChunk, secondChunk), manager.entityChunks.getById("A")?.get("chunk_ids"))
+            assertEquals(listOf(firstChunk, secondChunk), manager.relationChunks.getById("A#B")?.get("chunk_ids"))
+            val edge = assertNotNull(manager.graphStorage.getEdge("A", "B"))
+            assertEquals("first", edge["description"])
+            assertEquals(firstChunk, edge["source_id"])
+            assertEquals("1.0", edge["weight"])
+
+            assertEquals("success", service.deleteByDocId(firstId)["status"])
+            assertNull(manager.fullEntities.getById(firstId))
+            assertNull(manager.fullRelations.getById(firstId))
+            assertEquals(listOf(secondChunk), manager.relationChunks.getById("A#B")?.get("chunk_ids"))
+            assertEquals("second", manager.graphStorage.getEdge("A", "B")?.get("description"))
+            assertEquals(secondChunk, manager.graphStorage.getNode("A")?.get("source_id"))
+        }
+
+    @Test
+    fun `FIFO projects the newest source while retaining the previous description and weight`() =
+        runBlocking {
+            val model = mockk<ChatModel>()
+            every { model.chat(any<ChatRequest>()) } returnsMany listOf(extraction("first"), extraction("second"), extraction("third"))
+            val config =
+                mapOf(
+                    "llm_model_func" to model,
+                    "entity_extract_max_gleaning" to 0,
+                    "source_ids_limit_method" to "FIFO",
+                    "max_source_ids_per_relation" to 1,
+                )
+            val manager = StorageManager(directory.root.path, TestEmbeddings.mockEmbeddingModel(), globalConfig = config)
+            manager.initialize()
+            val service = IngestionService(manager, config, { it.map(Char::code) }, { it.map(Int::toChar).joinToString("") })
+            service.insert("first")
+            service.insert("second")
+            service.insert("third")
+            val firstChunk = "${computeMd5("first")}-chunk-000"
+            val secondChunk = "${computeMd5("second")}-chunk-000"
+            val thirdChunk = "${computeMd5("third")}-chunk-000"
+
+            val edge = assertNotNull(manager.graphStorage.getEdge("A", "B"))
+            assertEquals(listOf("first", "second", "third").joinToString(Constants.GRAPH_FIELD_SEP), edge["description"])
+            assertEquals(thirdChunk, edge["source_id"])
+            assertEquals("3.0", edge["weight"])
+            assertEquals(listOf(firstChunk, secondChunk, thirdChunk), manager.relationChunks.getById("A#B")?.get("chunk_ids"))
+
+            assertEquals("success", service.deleteByDocId(computeMd5("third"))["status"])
+            assertEquals(listOf(firstChunk, secondChunk), manager.relationChunks.getById("A#B")?.get("chunk_ids"))
+            assertEquals("second", manager.graphStorage.getEdge("A", "B")?.get("description"))
+            assertEquals("1.0", manager.graphStorage.getEdge("A", "B")?.get("weight"))
         }
 
     private fun extraction(description: String): ChatResponse =

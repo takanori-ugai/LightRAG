@@ -23,24 +23,6 @@ import java.time.Instant
 
 private val logger = KotlinLogging.logger {}
 
-internal suspend fun deleteLegacyRelationIndex(
-    source: String,
-    target: String,
-    vectors: BaseVectorStorage,
-    relations: BaseKVStorage?,
-) {
-    val endpoints = listOf(source, target).sorted()
-    val oldKey = endpoints.joinToString("#")
-    if (oldKey == relationKey(source, target)) return
-
-    fun belongsToEdge(row: Map<String, Any>?): Boolean =
-        listOfNotNull(row?.get("src_id") as? String, row?.get("tgt_id") as? String).sorted() == endpoints
-
-    val oldId = computeMd5(oldKey)
-    if (belongsToEdge(vectors.getById(oldId))) vectors.delete(listOf(oldId))
-    if (relations != null && belongsToEdge(relations.getById(oldKey))) relations.delete(listOf(oldKey))
-}
-
 internal fun relationKey(
     source: String,
     target: String,
@@ -247,29 +229,28 @@ suspend fun extractEntities(
                 .messages(initialMessages)
                 .responseFormat(ResponseFormat.JSON)
                 .build()
+        val initialResponse =
+            model
+                .chat(initialRequest)
+                .aiMessage()
+                ?.text()
+                .orEmpty()
         val initial =
-            decodeExtraction(
-                model
-                    .chat(initialRequest)
-                    .aiMessage()
-                    ?.text()
-                    .orEmpty(),
-            )
+            decodeExtraction(initialResponse)
                 ?: throw IllegalStateException("Invalid extraction JSON for chunk $chunkKey")
-        val (initialNodes, initialEdges) = processExtractionResult(initial, chunkKey, filePath, timestamp, includeEndpoints = false)
+        val (initialNodes, initialEdges) = processExtractionResult(initial, chunkKey, filePath, timestamp, directedRelations = true)
         val chunkNodes = initialNodes.toMutableMap()
         val chunkEdges = initialEdges.toMutableMap()
         if (gleaning > 0) {
-            val prior = Json.encodeToString(initial)
             val followUp =
                 "Extract only missing or corrected entities and relationships from the original text. " +
                     "Return the same JSON object with entities and relations arrays, or empty arrays if there are no corrections."
             val inputTokens =
                 tokenizer?.let { count ->
-                    listOf(systemPrompt, userPrompt, prior, followUp).sumOf { count(it).size }
+                    listOf(systemPrompt, userPrompt, initialResponse, followUp).sumOf { count(it).size }
                 }
             if (tokenLimit <= 0 || inputTokens == null || inputTokens <= tokenLimit) {
-                val messages = initialMessages + listOf(AiMessage(prior), UserMessage(followUp))
+                val messages = initialMessages + listOf(AiMessage(initialResponse), UserMessage(followUp))
                 val request =
                     ChatRequest
                         .builder()
@@ -294,14 +275,23 @@ suspend fun extractEntities(
                         logger.warn { "Invalid follow-up extraction JSON for chunk $chunkKey; retaining the initial extraction" }
                         ExtractionResult()
                     }
-                val (extraNodes, extraEdges) = processExtractionResult(gleaned, chunkKey, filePath, timestamp, includeEndpoints = false)
+                val (extraNodes, extraEdges) =
+                    processExtractionResult(
+                        gleaned,
+                        chunkKey,
+                        filePath,
+                        Instant.now().epochSecond,
+                        directedRelations = true,
+                    )
                 preferDetailed(chunkNodes, extraNodes) { it.description }
                 preferDetailed(chunkEdges, extraEdges) { it.description }
             }
         }
-        addMissingEndpoints(chunkNodes, chunkEdges)
         chunkNodes.forEach { (name, list) -> nodes.computeIfAbsent(name) { mutableListOf() }.addAll(list) }
-        chunkEdges.forEach { (key, list) -> edges.computeIfAbsent(key) { mutableListOf() }.addAll(list) }
+        chunkEdges.values.forEach { list ->
+            val first = list.first()
+            edges.computeIfAbsent(relationKey(first.srcId, first.tgtId)) { mutableListOf() }.addAll(list)
+        }
     }
 
     return nodes to edges
@@ -318,7 +308,7 @@ fun processExtractionResult(
     chunkKey: String,
     filePath: String = "unknown_source",
     timestamp: Long = 0,
-    includeEndpoints: Boolean = true,
+    directedRelations: Boolean = false,
 ): Pair<Map<String, List<EntityExtractionResult>>, Map<String, List<RelationExtractionResult>>> {
     val nodes = mutableMapOf<String, List<EntityExtractionResult>>()
     val edges = mutableMapOf<String, List<RelationExtractionResult>>()
@@ -337,7 +327,7 @@ fun processExtractionResult(
         val target = normalizeExtractedText(relation.target, identifier = true)
         val description = normalizeExtractedText(relation.description)
         if (source.isEmpty() || target.isEmpty() || source == target || description.isEmpty()) continue
-        val key = relationKey(source, target)
+        val key = if (directedRelations) Json.encodeToString(listOf(source, target)) else relationKey(source, target)
         val item =
             RelationExtractionResult(
                 source,
@@ -352,7 +342,6 @@ fun processExtractionResult(
         edges[key] = edges[key].orEmpty() + item
     }
 
-    if (includeEndpoints) addMissingEndpoints(nodes, edges)
     return nodes to edges
 }
 
@@ -379,44 +368,16 @@ private fun <T> preferDetailed(
     description: (T) -> String,
 ) {
     for ((key, candidates) in additions) {
-        val oldLength = base[key]?.maxOfOrNull { description(it).length } ?: -1
-        val newLength = candidates.maxOfOrNull { description(it).length } ?: -1
-        if (newLength > oldLength) base[key] = candidates
+        val oldLength = base[key]?.firstOrNull()?.let { codePointLength(description(it)) } ?: -1
+        if (codePointLength(description(candidates.first())) > oldLength) base[key] = candidates
     }
 }
 
-private fun addMissingEndpoints(
-    nodes: MutableMap<String, List<EntityExtractionResult>>,
-    edges: Map<String, List<RelationExtractionResult>>,
-) {
-    for (edge in edges.values.flatten()) {
-        for (name in listOf(edge.srcId, edge.tgtId)) {
-            nodes.putIfAbsent(
-                name,
-                listOf(
-                    EntityExtractionResult(
-                        name,
-                        "UNKNOWN",
-                        edge.description,
-                        edge.sourceId,
-                        edge.filePath,
-                        edge.timestamp,
-                    ),
-                ),
-            )
-        }
-    }
-}
+private fun codePointLength(text: String): Int = text.codePointCount(0, text.length)
 
 /**
- * Merges nodes and edges into the knowledge graph.
- * @param nodes A map of nodes.
- * @param edges A map of edges.
- * @param knowledgeGraphInst The knowledge graph instance.
- * @param entitiesVdb The vector storage for entities.
- * @param relationshipsVdb The vector storage for relationships.
- * @param fullEntities The key-value storage for full entities.
- * @param fullRelations The key-value storage for full relations.
+ * Merges explicit entities before relations. Callers must persist the document's
+ * candidate anchors before calling this function and serialize graph writers.
  */
 suspend fun mergeNodesAndEdges(
     nodes: Map<String, List<EntityExtractionResult>>,
@@ -424,136 +385,181 @@ suspend fun mergeNodesAndEdges(
     knowledgeGraphInst: BaseGraphStorage,
     entitiesVdb: BaseVectorStorage,
     relationshipsVdb: BaseVectorStorage,
-    fullEntities: BaseKVStorage? = null,
-    fullRelations: BaseKVStorage? = null,
     mergeExisting: Boolean = true,
     describe: suspend (String, String, List<String>) -> String = { _, _, fragments -> fragments.joinToString(Constants.GRAPH_FIELD_SEP) },
     embeddingContent: (String) -> String = { it },
+    sourceLimits: GraphSourceLimits = GraphSourceLimits(),
+    entityChunks: BaseKVStorage? = null,
+    relationChunks: BaseKVStorage? = null,
+    rebuiltEntitySources: Map<String, List<String>> = emptyMap(),
+    rebuiltRelationSources: Map<String, List<String>> = emptyMap(),
 ) {
-    // 1. Process Nodes
-    for ((name, entityList) in nodes) {
+    suspend fun writeNode(
+        name: String,
+        data: Map<String, String>,
+    ) {
+        val content = embeddingContent("$name\n${data["description"].orEmpty()}")
+        knowledgeGraphInst.upsertNode(name, data)
+        entitiesVdb.upsert(
+            mapOf(
+                entityVectorId(name) to
+                    mapOf(
+                        "content" to content,
+                        "entity_name" to name,
+                        "entity_type" to (data["entity_type"] ?: "UNKNOWN"),
+                        "created_at" to (data["created_at"]?.toLongOrNull() ?: 0L),
+                        "source_id" to data["source_id"].orEmpty(),
+                        "file_path" to (data["file_path"] ?: "unknown_source"),
+                    ),
+            ),
+        )
+        entitiesVdb.delete(listOf(computeMd5(name)))
+    }
+
+    for ((name, candidates) in nodes) {
         val existing = if (mergeExisting) knowledgeGraphInst.getNode(name).orEmpty() else emptyMap()
+        val previous = if (mergeExisting) entityChunks.trackedSources(name, existing["source_id"]) else emptyList()
+        val full = rebuiltEntitySources[name] ?: (previous + candidates.map { it.sourceId }).filter(::isEvidence).distinct()
+        val visible = sourceLimits.visible(full, relation = false)
+        val accepted =
+            candidates.filter {
+                if (mergeExisting) sourceLimits.accepts(it.sourceId, previous, visible) else it.sourceId in visible
+            }
+        entityChunks.writeSources(name, full)
+        if (existing.isNotEmpty() && accepted.isEmpty()) continue
+
         val newDescriptions =
-            entityList
-                .sortedWith(compareBy<EntityExtractionResult> { it.timestamp }.thenByDescending { it.description.length })
+            accepted
+                .distinctBy { it.description }
+                .sortedWith(compareBy<EntityExtractionResult> { it.timestamp }.thenByDescending { codePointLength(it.description) })
                 .map { it.description }
-        val fragments = descriptionFragments(existing, newDescriptions)
+        val fragments = descriptionFragments(existing, newDescriptions).ifEmpty { listOf("Entity $name") }
         val description = mergedDescription(existing, "Entity", name, fragments, describe)
-        val sourceIds = mergeGraphFields(existing["source_id"], entityList.map { it.sourceId })
-        val filePath = mergeGraphFields(existing["file_path"], entityList.map { it.filePath })
-        val typeCounts =
-            (
-                entityList
-                    .filterNot { it.sourceId in existing["source_id"].orEmpty().split(Constants.GRAPH_FIELD_SEP) }
-                    .map { it.entityType } + listOfNotNull(existing["entity_type"])
-            ).mapNotNull(::normalizeExtractedType)
-                .filter { it != "unknown" }
+        val types = accepted.map { it.entityType } + listOfNotNull(existing["entity_type"]?.substringBefore(',')?.trim())
+        val majorityType =
+            types
                 .groupingBy { it }
                 .eachCount()
-        val majorityType =
-            typeCounts.entries.minWithOrNull(compareByDescending<Map.Entry<String, Int>> { it.value }.thenBy { it.key })?.key ?: "UNKNOWN"
-
-        val nodeData =
+                .maxByOrNull { it.value }
+                ?.key ?: "UNKNOWN"
+        val data =
             existing +
                 mapOf(
                     "entity_id" to name,
                     "entity_type" to majorityType,
                     "purge_placeholder" to "false",
+                    "manual_contribution" to existing.hasManualContribution().toString(),
+                    "truncate" to sourceLimits.truncation(full, visible),
                     "description" to description,
-                    "source_id" to sourceIds,
-                    "file_path" to filePath,
+                    "source_id" to visible.joinToString(Constants.GRAPH_FIELD_SEP),
+                    "file_path" to sourceLimits.paths(existing["file_path"].graphSources() + accepted.map { it.filePath }),
                     "created_at" to Instant.now().epochSecond.toString(),
                 ) + fragmentMetadata(description, fragments)
-
-        val entityContent = embeddingContent("$name\n$description")
-        val vdbData =
-            mapOf(
-                computeMd5(name) to
-                    mapOf(
-                        "content" to entityContent,
-                        "entity_name" to name,
-                        "entity_type" to majorityType,
-                        "created_at" to nodeData.getValue("created_at").toLong(),
-                        "source_id" to sourceIds,
-                        "file_path" to filePath,
-                    ),
-            )
-        knowledgeGraphInst.upsertNode(name, nodeData)
-        fullEntities?.upsert(mapOf(name to nodeData))
-        entitiesVdb.upsert(vdbData)
+        writeNode(name, data)
     }
 
-    // 2. Process Edges
-    for ((key, edgeList) in edges) {
-        val first = edgeList.first()
+    for ((key, candidates) in edges) {
+        val first = candidates.first()
         val (src, tgt) = listOf(first.srcId, first.tgtId).sorted()
         val existing = if (mergeExisting) knowledgeGraphInst.getEdge(src, tgt).orEmpty() else emptyMap()
+        val previous = if (mergeExisting) relationChunks.trackedSources(key, existing["source_id"]) else emptyList()
+        val full = rebuiltRelationSources[key] ?: (previous + candidates.map { it.sourceId }).filter(::isEvidence).distinct()
+        val visible = sourceLimits.visible(full, relation = true)
+        val accepted =
+            candidates.filter {
+                if (mergeExisting) sourceLimits.accepts(it.sourceId, previous, visible) else it.sourceId in visible
+            }
+        relationChunks.writeSources(key, full)
+        if (existing.isNotEmpty() && accepted.isEmpty()) continue
+
         val newDescriptions =
-            edgeList
-                .sortedWith(compareBy<RelationExtractionResult> { it.timestamp }.thenByDescending { it.description.length })
+            accepted
+                .distinctBy { it.description }
+                .sortedWith(compareBy<RelationExtractionResult> { it.timestamp }.thenByDescending { codePointLength(it.description) })
                 .map { it.description }
-        val fragments = descriptionFragments(existing, newDescriptions)
-        val description = mergedDescription(existing, "Relation", "$src ↔ $tgt", fragments, describe)
-        val allKeywords =
-            (listOfNotNull(existing["keywords"]) + edgeList.map { it.keywords })
+        val fragments = descriptionFragments(existing, newDescriptions).ifEmpty { listOf("Relation between $src and $tgt") }
+        val relationName = if (mergeExisting) "($src, $tgt)" else "$src-$tgt"
+        val description = mergedDescription(existing, "Relation", relationName, fragments, describe)
+        val keywords =
+            (existing["keywords"].graphSources() + accepted.map { it.keywords })
                 .flatMap { it.split(",") }
-                .map { it.trim() }
-                .filter { it.isNotEmpty() }
+                .map(String::trim)
+                .filter(String::isNotEmpty)
                 .toSortedSet()
                 .joinToString(",")
-        val sourceIds = mergeGraphFields(existing["source_id"], edgeList.map { it.sourceId })
-        val oldSources = existing["source_id"].orEmpty().split(Constants.GRAPH_FIELD_SEP).toSet()
-        val evidenceCount = sourceIds.split(Constants.GRAPH_FIELD_SEP).count(::isEvidence)
-        val addedWeight = edgeList.filter { isEvidence(it.sourceId) && it.sourceId !in oldSources }.sumOf { it.weight }
-        val oldWeight = existing["weight"]?.toDoubleOrNull()?.takeIf { it.isFinite() && it >= 0 } ?: 0.0
-        val weight = maxOf(oldWeight + addedWeight, evidenceCount.toDouble())
-        val filePath = mergeGraphFields(existing["file_path"], edgeList.map { it.filePath })
-
+        val oldSources = existing["source_id"].graphSources().toSet()
+        val addedWeight = accepted.filter { isEvidence(it.sourceId) && it.sourceId !in oldSources }.sumOf { it.weight }
+        val oldWeight = if (existing.isEmpty()) 0.0 else existing["weight"]?.toDoubleOrNull()?.takeIf(Double::isFinite) ?: 1.0
+        val weight = maxOf(oldWeight + addedWeight, visible.size.toDouble())
+        val filePath = sourceLimits.paths(existing["file_path"].graphSources() + accepted.map { it.filePath })
+        val sourceId = visible.joinToString(Constants.GRAPH_FIELD_SEP)
+        val now = Instant.now().epochSecond.toString()
         val edgeData =
             existing +
                 mapOf(
                     "weight" to weight.toString(),
+                    "manual_contribution" to existing.hasManualContribution().toString(),
+                    "truncate" to sourceLimits.truncation(full, visible),
                     "description" to description,
-                    "keywords" to allKeywords,
-                    "source_id" to sourceIds,
+                    "keywords" to keywords,
+                    "source_id" to sourceId,
                     "src_id" to src,
                     "tgt_id" to tgt,
                     "file_path" to filePath,
-                    "created_at" to Instant.now().epochSecond.toString(),
+                    "created_at" to now,
                 ) + fragmentMetadata(description, fragments)
+        val relContent = embeddingContent("$keywords\t$src\n$tgt\n$description")
 
-        val relContent = embeddingContent("$allKeywords\t$src\n$tgt\n$description")
-        val vdbData =
+        for (name in listOf(src, tgt)) {
+            val node = knowledgeGraphInst.getNode(name)
+            if (node == null) {
+                entityChunks.writeSources(name, full)
+                writeNode(
+                    name,
+                    mapOf(
+                        "entity_id" to name,
+                        "entity_type" to "UNKNOWN",
+                        "description" to description,
+                        "source_id" to sourceId,
+                        "file_path" to filePath,
+                        "created_at" to now,
+                        "truncate" to "",
+                    ),
+                )
+            } else if (mergeExisting) {
+                val previousNodeSources = entityChunks.trackedSources(name, node["source_id"])
+                val combined = (previousNodeSources + visible).distinct()
+                if (combined != previousNodeSources) entityChunks.writeSources(name, combined)
+                val nodeSourceId = sourceLimits.visible(combined, relation = false).joinToString(Constants.GRAPH_FIELD_SEP)
+                if (nodeSourceId != node["source_id"] ||
+                    entitiesVdb.getById(entityVectorId(name))?.get("source_id") != nodeSourceId
+                ) {
+                    writeNode(name, node + ("source_id" to nodeSourceId))
+                }
+            }
+        }
+
+        val vectorId = relationshipsVdb.relationVectorId(src, tgt)
+        knowledgeGraphInst.upsertEdge(src, tgt, edgeData)
+        relationshipsVdb.upsert(
             mapOf(
-                computeMd5(key) to
+                vectorId to
                     mapOf(
                         "content" to relContent,
                         "src_id" to src,
                         "tgt_id" to tgt,
-                        "keywords" to allKeywords,
-                        "created_at" to edgeData.getValue("created_at").toLong(),
-                        "source_id" to sourceIds,
+                        "keywords" to keywords,
+                        "description" to description,
+                        "weight" to weight,
+                        "created_at" to now.toLong(),
+                        "source_id" to sourceId,
                         "file_path" to filePath,
                     ),
-            )
-        knowledgeGraphInst.upsertEdge(src, tgt, edgeData)
-        fullRelations?.upsert(mapOf(key to edgeData))
-        relationshipsVdb.upsert(vdbData)
-        deleteLegacyRelationIndex(src, tgt, relationshipsVdb, fullRelations)
+            ),
+        )
+        relationshipsVdb.deleteRelationVectors(src, tgt, keep = vectorId)
     }
 }
-
-private fun mergeGraphFields(
-    existing: String?,
-    additions: List<String>,
-): String =
-    (listOfNotNull(existing) + additions)
-        .flatMap { it.split(Constants.GRAPH_FIELD_SEP) }
-        .filter { it.isNotBlank() }
-        .distinct()
-        .joinToString(Constants.GRAPH_FIELD_SEP)
-
-private fun isEvidence(source: String): Boolean = source.isNotBlank() && source != "manual_creation" && source != "UNKNOWN"
 
 private const val DESCRIPTION_FRAGMENTS = "description_fragments"
 private const val DESCRIPTION_DIGEST = "description_digest"
@@ -579,12 +585,15 @@ private suspend fun mergedDescription(
     name: String,
     fragments: List<String>,
     describe: suspend (String, String, List<String>) -> String,
-): String =
-    if (existing[DESCRIPTION_FRAGMENTS] != null && fragments == previousFragments(existing)) {
-        existing["description"].orEmpty()
-    } else {
-        describe(type, name, fragments)
-    }
+): String {
+    val previous = previousFragments(existing)
+    if (existing[DESCRIPTION_FRAGMENTS] != null && fragments == previous) return existing["description"].orEmpty()
+
+    val storedDescriptions = existing["description"].graphSources()
+    val additions = fragments - previous.toSet()
+    val inputs = (storedDescriptions + additions).distinct().ifEmpty { fragments }
+    return describe(type, name, inputs)
+}
 
 private fun fragmentMetadata(
     description: String,
