@@ -1,12 +1,9 @@
 package lightrag.api.routers
 
 import io.github.oshai.kotlinlogging.KotlinLogging
-import io.ktor.http.HttpMethod
 import io.ktor.http.HttpStatusCode
 import io.ktor.server.application.Application
-import io.ktor.server.application.ApplicationCallPipeline
 import io.ktor.server.application.call
-import io.ktor.server.request.httpMethod
 import io.ktor.server.request.receive
 import io.ktor.server.response.respond
 import io.ktor.server.routing.get
@@ -181,29 +178,12 @@ fun Application.configureGraphRoutes(rag: LightRAG) {
         }
 
         route("/graph") {
-            intercept(ApplicationCallPipeline.Call) {
-                if (call.request.httpMethod == HttpMethod.Post) {
-                    rag.storageManager.documentWriteLock.withLock { proceed() }
-                } else {
-                    proceed()
-                }
-            }
-
             post("/entity/edit") {
                 val request = call.receive<EntityUpdateRequest>()
                 val graph = rag.storageManager.chunkEntityRelationGraph
                 val fullEntities = rag.storageManager.fullEntities
                 val entitiesVdb = rag.storageManager.entitiesVdb
                 val relationshipsVdb = rag.storageManager.relationshipsVdb
-
-                val existing = graph.getNode(request.entityName)
-                if (existing == null) {
-                    call.respond(
-                        HttpStatusCode.NotFound,
-                        mapOf("status" to "error", "message" to "Entity '${request.entityName}' not found"),
-                    )
-                    return@post
-                }
 
                 val desiredName = request.updatedData["entity_name"] ?: request.entityName
                 val renaming = desiredName != request.entityName
@@ -216,75 +196,89 @@ fun Application.configureGraphRoutes(rag: LightRAG) {
                     return@post
                 }
 
-                val targetExists = renaming && graph.hasNode(desiredName)
-                if (targetExists && !request.allowMerge) {
-                    call.respond(
-                        HttpStatusCode.BadRequest,
-                        mapOf(
-                            "status" to "error",
-                            "message" to "Target entity '$desiredName' already exists; set allow_merge=true to merge",
-                        ),
-                    )
-                    return@post
-                }
-
-                val operationSummary =
-                    mutableMapOf<String, Any?>(
-                        "merged" to targetExists,
-                        "merge_status" to if (targetExists) "success" else "not_attempted",
-                        "merge_error" to null,
-                        "operation_status" to "success",
-                        "target_entity" to if (renaming) desiredName else null,
-                        "final_entity" to desiredName,
-                        "renamed" to renaming,
-                    )
-
                 runCatching {
-                    val baseNode =
-                        if (targetExists) {
-                            val merged = graph.getNode(desiredName)?.toMutableMap() ?: mutableMapOf()
-                            existing.forEach { (k, v) -> merged.putIfAbsent(k, v) }
-                            merged
-                        } else {
-                            existing.toMutableMap()
+                    rag.storageManager.documentWriteLock.withLock {
+                        val existing = graph.getNode(request.entityName)
+                        if (existing == null) {
+                            call.respond(
+                                HttpStatusCode.NotFound,
+                                mapOf("status" to "error", "message" to "Entity '${request.entityName}' not found"),
+                            )
+                            return@post
                         }
-                    baseNode.putAll(request.updatedData)
-                    baseNode["entity_id"] = desiredName
 
-                    if (renaming) {
-                        val connectedEdges = graph.getNodeEdges(request.entityName).orEmpty()
-                        connectedEdges.forEach { (src, tgt) ->
-                            val other = if (src == request.entityName) tgt else src
-                            val edgeData = graph.getEdge(src, tgt)?.toMutableMap() ?: mutableMapOf()
-                            edgeData["src_id"] = desiredName
-                            edgeData["tgt_id"] = other
-                            graph.upsertEdge(desiredName, other, edgeData)
-                        }
-                        graph.deleteNode(request.entityName)
-                        entitiesVdb.deleteEntity(request.entityName)
-                        relationshipsVdb.deleteEntityRelation(request.entityName)
-                        fullEntities.delete(listOf(request.entityName))
-                    }
-
-                    graph.upsertNode(desiredName, baseNode)
-                    fullEntities.upsert(mapOf(desiredName to baseNode))
-
-                    val description = baseNode["description"] ?: ""
-                    val vdbData =
-                        mapOf(
-                            computeMd5(desiredName) to
+                        val targetExists = renaming && graph.hasNode(desiredName)
+                        if (targetExists && !request.allowMerge) {
+                            call.respond(
+                                HttpStatusCode.BadRequest,
                                 mapOf(
-                                    "content" to "$desiredName\n$description",
-                                    "entity_name" to desiredName,
+                                    "status" to "error",
+                                    "message" to "Target entity '$desiredName' already exists; set allow_merge=true to merge",
                                 ),
-                        )
-                    entitiesVdb.upsert(vdbData)
+                            )
+                            return@post
+                        }
 
-                    mapOf("status" to "success", "message" to "Entity updated successfully", "data" to baseNode)
+                        val operationSummary =
+                            mutableMapOf<String, Any?>(
+                                "merged" to targetExists,
+                                "merge_status" to if (targetExists) "success" else "not_attempted",
+                                "merge_error" to null,
+                                "operation_status" to "success",
+                                "target_entity" to if (renaming) desiredName else null,
+                                "final_entity" to desiredName,
+                                "renamed" to renaming,
+                            )
+
+                        val baseNode =
+                            if (targetExists) {
+                                val merged = graph.getNode(desiredName)?.toMutableMap() ?: mutableMapOf()
+                                existing.forEach { (k, v) -> merged.putIfAbsent(k, v) }
+                                merged
+                            } else {
+                                existing.toMutableMap()
+                            }
+                        baseNode.putAll(request.updatedData)
+                        baseNode["entity_id"] = desiredName
+
+                        if (renaming) {
+                            val connectedEdges = graph.getNodeEdges(request.entityName).orEmpty()
+                            connectedEdges.forEach { (src, tgt) ->
+                                val other = if (src == request.entityName) tgt else src
+                                val edgeData = graph.getEdge(src, tgt)?.toMutableMap() ?: mutableMapOf()
+                                edgeData["src_id"] = desiredName
+                                edgeData["tgt_id"] = other
+                                graph.upsertEdge(desiredName, other, edgeData)
+                            }
+                            graph.deleteNode(request.entityName)
+                            entitiesVdb.deleteEntity(request.entityName)
+                            relationshipsVdb.deleteEntityRelation(request.entityName)
+                            fullEntities.delete(listOf(request.entityName))
+                        }
+
+                        graph.upsertNode(desiredName, baseNode)
+                        fullEntities.upsert(mapOf(desiredName to baseNode))
+
+                        val description = baseNode["description"] ?: ""
+                        val vdbData =
+                            mapOf(
+                                computeMd5(desiredName) to
+                                    mapOf(
+                                        "content" to "$desiredName\n$description",
+                                        "entity_name" to desiredName,
+                                    ),
+                            )
+                        entitiesVdb.upsert(vdbData)
+
+                        mapOf(
+                            "status" to "success",
+                            "message" to "Entity updated successfully",
+                            "data" to baseNode,
+                            "operation_summary" to operationSummary,
+                        )
+                    }
                 }.onSuccess { response ->
-                    call.respond(
-                        response + mapOf("operation_summary" to operationSummary),
-                    )
+                    call.respond(response)
                 }.onFailure {
                     logger.error(it) { "Error updating entity '${request.entityName}'" }
                     call.respond(
@@ -297,43 +291,51 @@ fun Application.configureGraphRoutes(rag: LightRAG) {
             post("/relation/edit") {
                 val request = call.receive<RelationUpdateRequest>()
                 val graph = rag.storageManager.chunkEntityRelationGraph
-                val existing = graph.getEdge(request.sourceId, request.targetId)
-                if (existing == null) {
-                    call.respond(
-                        HttpStatusCode.NotFound,
-                        mapOf(
-                            "status" to "error",
-                            "message" to "Relation between '${request.sourceId}' and '${request.targetId}' not found",
-                        ),
-                    )
-                    return@post
-                }
-
                 runCatching {
-                    val updated = existing.toMutableMap()
-                    updated.putAll(request.updatedData)
-                    updated["src_id"] = request.sourceId
-                    updated["tgt_id"] = request.targetId
-                    graph.upsertEdge(request.sourceId, request.targetId, updated)
-
-                    val key = listOf(request.sourceId, request.targetId).sorted().joinToString("#")
-                    rag.storageManager.fullRelations.upsert(mapOf(key to updated))
-
-                    val description = updated["description"] ?: ""
-                    val keywords = updated["keywords"] ?: ""
-                    val relContent = "$keywords\t${request.sourceId}\n${request.targetId}\n$description"
-                    val vdbData =
-                        mapOf(
-                            computeMd5(key) to
+                    rag.storageManager.documentWriteLock.withLock {
+                        val existing = graph.getEdge(request.sourceId, request.targetId)
+                        if (existing == null) {
+                            call.respond(
+                                HttpStatusCode.NotFound,
                                 mapOf(
-                                    "content" to relContent,
-                                    "src_id" to request.sourceId,
-                                    "tgt_id" to request.targetId,
+                                    "status" to "error",
+                                    "message" to "Relation between '${request.sourceId}' and '${request.targetId}' not found",
                                 ),
-                        )
-                    rag.storageManager.relationshipsVdb.upsert(vdbData)
+                            )
+                            return@post
+                        }
 
-                    updated
+                        val updated = existing.toMutableMap()
+                        updated.putAll(request.updatedData)
+                        updated["src_id"] = request.sourceId
+                        updated["tgt_id"] = request.targetId
+                        graph.upsertEdge(request.sourceId, request.targetId, updated)
+
+                        val key = lightrag.operate.relationKey(request.sourceId, request.targetId)
+                        rag.storageManager.fullRelations.upsert(mapOf(key to updated))
+
+                        val description = updated["description"] ?: ""
+                        val keywords = updated["keywords"] ?: ""
+                        val relContent = "$keywords\t${request.sourceId}\n${request.targetId}\n$description"
+                        val vdbData =
+                            mapOf(
+                                computeMd5(key) to
+                                    mapOf(
+                                        "content" to relContent,
+                                        "src_id" to request.sourceId,
+                                        "tgt_id" to request.targetId,
+                                    ),
+                            )
+                        rag.storageManager.relationshipsVdb.upsert(vdbData)
+                        lightrag.operate.deleteLegacyRelationIndex(
+                            request.sourceId,
+                            request.targetId,
+                            rag.storageManager.relationshipsVdb,
+                            rag.storageManager.fullRelations,
+                        )
+
+                        updated
+                    }
                 }.onSuccess {
                     call.respond(
                         mapOf(
@@ -365,24 +367,28 @@ fun Application.configureGraphRoutes(rag: LightRAG) {
                 }
 
                 runCatching {
-                    require(!graph.hasNode(request.entityName)) { "Entity '${request.entityName}' already exists" }
-                    val data = request.entityData.toMutableMap()
-                    data.putIfAbsent("entity_id", request.entityName)
-                    graph.upsertNode(request.entityName, data)
-                    rag.storageManager.fullEntities.upsert(mapOf(request.entityName to data))
+                    rag.storageManager.documentWriteLock.withLock {
+                        require(!graph.hasNode(request.entityName)) { "Entity '${request.entityName}' already exists" }
+                        val data = request.entityData.toMutableMap()
+                        data.putIfAbsent("entity_id", request.entityName)
 
-                    val description = data["description"] ?: ""
-                    val vdbData =
-                        mapOf(
-                            computeMd5(request.entityName) to
-                                mapOf(
-                                    "content" to "${request.entityName}\n$description",
-                                    "entity_name" to request.entityName,
-                                ),
-                        )
-                    rag.storageManager.entitiesVdb.upsert(vdbData)
+                        val description = data["description"] ?: ""
+                        val vdbData =
+                            mapOf(
+                                computeMd5(request.entityName) to
+                                    mapOf(
+                                        "content" to "${request.entityName}\n$description",
+                                        "entity_name" to request.entityName,
+                                    ),
+                            )
+                        // A failed embedding leaves no entity. If the graph write fails later,
+                        // retrying the same entity rewrites the deterministic vector ID.
+                        rag.storageManager.entitiesVdb.upsert(vdbData)
+                        rag.storageManager.fullEntities.upsert(mapOf(request.entityName to data))
+                        graph.upsertNode(request.entityName, data)
 
-                    data
+                        data
+                    }
                 }.onSuccess {
                     call.respond(
                         mapOf(
@@ -418,29 +424,37 @@ fun Application.configureGraphRoutes(rag: LightRAG) {
                 }
 
                 runCatching {
-                    val data = request.relationData.toMutableMap()
-                    data["src_id"] = request.sourceEntity
-                    data["tgt_id"] = request.targetEntity
-                    graph.upsertEdge(request.sourceEntity, request.targetEntity, data)
+                    rag.storageManager.documentWriteLock.withLock {
+                        val data = request.relationData.toMutableMap()
+                        data["src_id"] = request.sourceEntity
+                        data["tgt_id"] = request.targetEntity
+                        graph.upsertEdge(request.sourceEntity, request.targetEntity, data)
 
-                    val key = listOf(request.sourceEntity, request.targetEntity).sorted().joinToString("#")
-                    rag.storageManager.fullRelations.upsert(mapOf(key to data))
+                        val key = lightrag.operate.relationKey(request.sourceEntity, request.targetEntity)
+                        rag.storageManager.fullRelations.upsert(mapOf(key to data))
 
-                    val description = data["description"] ?: ""
-                    val keywords = data["keywords"] ?: ""
-                    val relContent = "$keywords\t${request.sourceEntity}\n${request.targetEntity}\n$description"
-                    val vdbData =
-                        mapOf(
-                            computeMd5(key) to
-                                mapOf(
-                                    "content" to relContent,
-                                    "src_id" to request.sourceEntity,
-                                    "tgt_id" to request.targetEntity,
-                                ),
+                        val description = data["description"] ?: ""
+                        val keywords = data["keywords"] ?: ""
+                        val relContent = "$keywords\t${request.sourceEntity}\n${request.targetEntity}\n$description"
+                        val vdbData =
+                            mapOf(
+                                computeMd5(key) to
+                                    mapOf(
+                                        "content" to relContent,
+                                        "src_id" to request.sourceEntity,
+                                        "tgt_id" to request.targetEntity,
+                                    ),
+                            )
+                        rag.storageManager.relationshipsVdb.upsert(vdbData)
+                        lightrag.operate.deleteLegacyRelationIndex(
+                            request.sourceEntity,
+                            request.targetEntity,
+                            rag.storageManager.relationshipsVdb,
+                            rag.storageManager.fullRelations,
                         )
-                    rag.storageManager.relationshipsVdb.upsert(vdbData)
 
-                    data
+                        data
+                    }
                 }.onSuccess {
                     call.respond(
                         mapOf(
@@ -473,33 +487,35 @@ fun Application.configureGraphRoutes(rag: LightRAG) {
                 }
 
                 runCatching {
-                    require(graph.hasNode(request.entityToChangeInto)) {
-                        "Target entity '${request.entityToChangeInto}' does not exist"
-                    }
-
-                    request.entitiesToChange.forEach { source ->
-                        require(graph.hasNode(source)) { "Source entity '$source' does not exist" }
-                    }
-
-                    request.entitiesToChange.forEach { source ->
-                        val edges = graph.getNodeEdges(source).orEmpty()
-                        edges.forEach { (src, tgt) ->
-                            val other = if (src == source) tgt else src
-                            val edgeData = graph.getEdge(src, tgt)?.toMutableMap() ?: mutableMapOf()
-                            edgeData["src_id"] = request.entityToChangeInto
-                            edgeData["tgt_id"] = other
-                            graph.upsertEdge(request.entityToChangeInto, other, edgeData)
+                    rag.storageManager.documentWriteLock.withLock {
+                        require(graph.hasNode(request.entityToChangeInto)) {
+                            "Target entity '${request.entityToChangeInto}' does not exist"
                         }
-                        graph.deleteNode(source)
-                        rag.storageManager.entitiesVdb.deleteEntity(source)
-                        rag.storageManager.relationshipsVdb.deleteEntityRelation(source)
-                        rag.storageManager.fullEntities.delete(listOf(source))
-                    }
 
-                    mapOf(
-                        "merged_entity" to request.entityToChangeInto,
-                        "deleted_entities" to request.entitiesToChange,
-                    )
+                        request.entitiesToChange.forEach { source ->
+                            require(graph.hasNode(source)) { "Source entity '$source' does not exist" }
+                        }
+
+                        request.entitiesToChange.forEach { source ->
+                            val edges = graph.getNodeEdges(source).orEmpty()
+                            edges.forEach { (src, tgt) ->
+                                val other = if (src == source) tgt else src
+                                val edgeData = graph.getEdge(src, tgt)?.toMutableMap() ?: mutableMapOf()
+                                edgeData["src_id"] = request.entityToChangeInto
+                                edgeData["tgt_id"] = other
+                                graph.upsertEdge(request.entityToChangeInto, other, edgeData)
+                            }
+                            graph.deleteNode(source)
+                            rag.storageManager.entitiesVdb.deleteEntity(source)
+                            rag.storageManager.relationshipsVdb.deleteEntityRelation(source)
+                            rag.storageManager.fullEntities.delete(listOf(source))
+                        }
+
+                        mapOf(
+                            "merged_entity" to request.entityToChangeInto,
+                            "deleted_entities" to request.entitiesToChange,
+                        )
+                    }
                 }.onSuccess {
                     call.respond(
                         mapOf(

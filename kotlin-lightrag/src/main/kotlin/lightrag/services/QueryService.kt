@@ -84,11 +84,20 @@ class QueryService(
                 if (param.stream && streaming != null) {
                     QueryResult(responseIterator = streamAnswer(streaming, messages), isStreaming = true)
                 } else {
-                    QueryResult(content = chatModel.chat(messages).aiMessage()?.text().orEmpty())
+                    QueryResult(
+                        content =
+                            chatModel
+                                .chat(messages)
+                                .aiMessage()
+                                ?.text()
+                                .orEmpty(),
+                    )
                 }
             }
 
-            else -> error("Query mode was validated before dispatch")
+            else -> {
+                error("Query mode was validated before dispatch")
+            }
         }
     }
 }

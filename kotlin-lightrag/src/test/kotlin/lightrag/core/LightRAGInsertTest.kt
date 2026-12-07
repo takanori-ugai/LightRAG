@@ -121,6 +121,26 @@ class LightRAGInsertTest {
         }
     }
 
+    @Test
+    fun `only explicitly selected failed documents can be retried`() =
+        runBlocking {
+            withMockedRag { rag, _ ->
+                val failedContent = "A document to retry"
+                val failedId = lightrag.utils.computeMd5(failedContent)
+                val processedContent = "A document that already completed"
+                val processedId = lightrag.utils.computeMd5(processedContent)
+                rag.insert(listOf(failedContent, processedContent))
+                val statuses = rag.storageManager.docStatusStorage
+                statuses.upsert(mapOf(failedId to mapOf("status" to DocStatus.FAILED.value)))
+                statuses.indexDoneCallback()
+
+                rag.insert(failedContent)
+                assertEquals(setOf(failedId), statuses.getDocsByStatus(DocStatus.FAILED).keys)
+                assertEquals(setOf(failedId), rag.retryFailedDocuments(setOf(processedId, failedId)))
+                assertEquals(setOf(failedId, processedId), statuses.getDocsByStatus(DocStatus.PROCESSED).keys)
+            }
+        }
+
     private suspend fun withMockedRag(block: suspend (LightRAG, File) -> Unit) {
         val tempDir = File("build/tmp/test_rag_storage_mockk_${System.currentTimeMillis()}").apply { mkdirs() }
         val (rag) = buildMockedRag(tempDir)

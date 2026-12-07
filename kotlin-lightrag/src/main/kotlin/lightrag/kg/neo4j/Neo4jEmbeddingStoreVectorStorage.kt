@@ -284,9 +284,21 @@ class Neo4jEmbeddingStoreVectorStorage(
 
             val vector =
                 when {
-                    providedVector != null -> providedVector
-                    content != null -> embeddingFunc.embed(content).content().vector().toList()
-                    else -> emptyList()
+                    providedVector != null -> {
+                        providedVector
+                    }
+
+                    content != null -> {
+                        embeddingFunc
+                            .embed(content)
+                            .content()
+                            .vector()
+                            .toList()
+                    }
+
+                    else -> {
+                        emptyList()
+                    }
                 }
 
             check(content == null || vector.isNotEmpty()) { "Embedding was empty for '$id' in '$namespace'" }

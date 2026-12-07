@@ -37,24 +37,27 @@ class LightRAGQueryTest {
         }
 
     @Test
-    fun `query forwards a custom system template through the core API`() = runBlocking {
-        val param = QueryParam(mode = "mix", onlyNeedPrompt = true)
-        val template = "Custom {context_data}"
-        val expected = QueryResult(content = "preview")
-        coEvery { queryService.query("question", param, template) } returns expected
-        assertSame(expected, LightRAG(ingestionService, queryService, storageManager).query("question", param, template))
-    }
+    fun `query forwards a custom system template through the core API`() =
+        runBlocking {
+            val param = QueryParam(mode = "mix", onlyNeedPrompt = true)
+            val template = "Custom {context_data}"
+            val expected = QueryResult(content = "preview")
+            coEvery { queryService.query("question", param, template) } returns expected
+            assertSame(expected, LightRAG(ingestionService, queryService, storageManager).query("question", param, template))
+        }
 
     @Test
-    fun `bypass sends the custom system prompt and history followed by the normalized question`() = runBlocking {
-        val model = mockk<ChatModel>()
-        val expected = listOf<ChatMessage>(SystemMessage("Custom"), AiMessage("Earlier answer"), UserMessage("Next?"))
-        every { model.chat(expected) } returns ChatResponse.builder().aiMessage(AiMessage("Answer")).build()
-        val service = QueryService(storageManager, model, null, emptyMap(), { emptyList() }, { "" })
-        val rag = LightRAG(ingestionService, service, storageManager)
-        val param = QueryParam(mode = "bypass", conversationHistory = listOf(mapOf("role" to "assistant", "content" to "Earlier answer")))
-        assertEquals("Answer", rag.query("  Next?\n", param, "Custom")?.content)
-    }
+    fun `bypass sends the custom system prompt and history followed by the normalized question`() =
+        runBlocking {
+            val model = mockk<ChatModel>()
+            val expected = listOf<ChatMessage>(SystemMessage("Custom"), AiMessage("Earlier answer"), UserMessage("Next?"))
+            every { model.chat(expected) } returns ChatResponse.builder().aiMessage(AiMessage("Answer")).build()
+            val service = QueryService(storageManager, model, null, emptyMap(), { emptyList() }, { "" })
+            val rag = LightRAG(ingestionService, service, storageManager)
+            val param =
+                QueryParam(mode = "bypass", conversationHistory = listOf(mapOf("role" to "assistant", "content" to "Earlier answer")))
+            assertEquals("Answer", rag.query("  Next?\n", param, "Custom")?.content)
+        }
 
     @Test
     fun `insert delegates to IngestionService`() =

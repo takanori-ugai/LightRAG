@@ -120,6 +120,29 @@ paths:
           description: None of the requested documents exist
         '409':
           description: At least one document lacks usable graph attribution
+  /documents/reprocess_failed:
+    post:
+      summary: Retry selected failed documents
+      tags:
+        - Documents
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/DeleteDocRequest'
+      responses:
+        '200':
+          description: Document IDs granted a retry
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  retried_doc_ids:
+                    type: array
+                    items:
+                      type: string
   /documents/drop:
     delete:
       summary: Drop all persisted storage

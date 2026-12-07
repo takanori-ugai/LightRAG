@@ -98,9 +98,10 @@ class LightRAG(
         fileSources: List<String>? = null,
     ): String = ingestionService.insert(input, fileSources)
 
-    /**
-     * Rebuilds the derived storage if it is empty.
-     */
+    /** Grants one processing attempt to each selected failed document. */
+    suspend fun retryFailedDocuments(docIds: Set<String>): Set<String> = ingestionService.retryFailedDocuments(docIds)
+
+    /** Rebuilds the derived storage if it is empty. */
     suspend fun rebuildDerivedStorageIfEmpty() {
         ingestionService.rebuildDerivedStorageIfEmpty()
     }

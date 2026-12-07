@@ -72,7 +72,10 @@ data class DeleteDocRequest(
  *
  * @param rag The LightRAG instance to be used for document operations.
  */
-fun Application.configureDocumentRoutes(rag: LightRAG, parser: DocumentParser = DocumentParser()) {
+fun Application.configureDocumentRoutes(
+    rag: LightRAG,
+    parser: DocumentParser = DocumentParser(),
+) {
     val uploadLimit = 20L * 1024 * 1024
     routing {
         route("/documents") {
@@ -83,7 +86,11 @@ fun Application.configureDocumentRoutes(rag: LightRAG, parser: DocumentParser = 
                         try {
                             if (part is PartData.FileItem) {
                                 require(upload == null) { "Upload exactly one file" }
-                                val fileName = part.originalFileName.orEmpty().substringAfterLast('/').substringAfterLast('\\')
+                                val fileName =
+                                    part.originalFileName
+                                        .orEmpty()
+                                        .substringAfterLast('/')
+                                        .substringAfterLast('\\')
                                 require(fileName.isNotBlank()) { "File name is missing" }
                                 val bytes = part.provider().readBuffer(uploadLimit + 1).readByteArray()
                                 if (bytes.size > uploadLimit) throw UploadTooLargeException()
@@ -144,6 +151,11 @@ fun Application.configureDocumentRoutes(rag: LightRAG, parser: DocumentParser = 
                     }
             }
 
+            post("/reprocess_failed") {
+                val request = call.receive<DeleteDocRequest>()
+                call.respond(mapOf("retried_doc_ids" to rag.retryFailedDocuments(request.docIds.toSet())))
+            }
+
             get("/status_counts") {
                 call.respond(rag.getProcessingStatus())
             }
@@ -151,11 +163,12 @@ fun Application.configureDocumentRoutes(rag: LightRAG, parser: DocumentParser = 
             delete("/delete_document") {
                 val request = call.receive<DeleteDocRequest>()
                 val result = request.docIds.map { rag.deleteByDocId(it) }
-                val code = when {
-                    result.any { it["status"] == "conflict" } -> HttpStatusCode.Conflict
-                    result.isNotEmpty() && result.all { it["status"] == "not_found" } -> HttpStatusCode.NotFound
-                    else -> HttpStatusCode.OK
-                }
+                val code =
+                    when {
+                        result.any { it["status"] == "conflict" } -> HttpStatusCode.Conflict
+                        result.isNotEmpty() && result.all { it["status"] == "not_found" } -> HttpStatusCode.NotFound
+                        else -> HttpStatusCode.OK
+                    }
                 call.respond(code, result)
             }
 

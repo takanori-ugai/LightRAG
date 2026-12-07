@@ -16,7 +16,11 @@ internal class GraphMergeText(
     private val maxDescriptionTokens = (config["summary_max_tokens"] as? Number)?.toInt() ?: 1200
     private val contextSize = (config["summary_context_size"] as? Number)?.toInt() ?: 12000
 
-    suspend fun describe(type: String, name: String, fragments: List<String>): String {
+    suspend fun describe(
+        type: String,
+        name: String,
+        fragments: List<String>,
+    ): String {
         val joined = fragments.joinToString(Constants.GRAPH_FIELD_SEP)
         val chat = model ?: return joined
         if (fragments.size < 2 || (fragments.size < threshold && tokenizer(joined).size <= maxDescriptionTokens)) {
@@ -40,10 +44,14 @@ internal class GraphMergeText(
 
             // An oversized single fragment cannot be reduced without dropping context.
             if (batches.size == descriptions.size) return joined
-            descriptions = batches.map { batch ->
-                if (batch.size == 1) batch.single()
-                else chat.chat(render(type, name, batch)).trim().ifBlank { batch.joinToString(Constants.GRAPH_FIELD_SEP) }
-            }
+            descriptions =
+                batches.map { batch ->
+                    if (batch.size == 1) {
+                        batch.single()
+                    } else {
+                        chat.chat(render(type, name, batch)).trim().ifBlank { batch.joinToString(Constants.GRAPH_FIELD_SEP) }
+                    }
+                }
         }
     }
 
@@ -66,7 +74,11 @@ internal class GraphMergeText(
         return text.substring(0, text.offsetByCodePoints(0, low))
     }
 
-    private fun render(type: String, name: String, fragments: List<String>): String =
+    private fun render(
+        type: String,
+        name: String,
+        fragments: List<String>,
+    ): String =
         Prompts.SUMMARIZE_ENTITY_DESCRIPTIONS
             .replace("{description_type}", type)
             .replace("{summary_length}", length.toString())

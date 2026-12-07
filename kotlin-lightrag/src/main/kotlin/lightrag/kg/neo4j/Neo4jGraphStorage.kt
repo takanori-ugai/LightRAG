@@ -36,6 +36,7 @@ class Neo4jGraphStorage(
     override val namespace: String,
     override val globalConfig: Map<String, Any?>,
     override val embeddingFunc: EmbeddingModel,
+    explicitWorkspace: String? = null,
 ) : BaseGraphStorage {
     /**
      * The workspace of the storage.
@@ -66,13 +67,14 @@ class Neo4jGraphStorage(
         val originalWorkspace = globalConfig["workspace"] as? String
         val resolvedWorkspace =
             when {
+                explicitWorkspace != null -> explicitWorkspace
                 !neo4jWorkspace.isNullOrBlank() -> neo4jWorkspace
                 originalWorkspace.isNullOrBlank() -> "base"
                 else -> originalWorkspace
             }
         workspace = resolvedWorkspace
 
-        if (!neo4jWorkspace.isNullOrBlank()) {
+        if (explicitWorkspace == null && !neo4jWorkspace.isNullOrBlank()) {
             logger.info {
                 "Using NEO4J_WORKSPACE environment variable: '$neo4jWorkspace' " +
                     "(overriding '$originalWorkspace/$namespace')"

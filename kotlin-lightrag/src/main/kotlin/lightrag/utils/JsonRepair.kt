@@ -26,22 +26,33 @@ object JsonRepair {
 }
 
 internal fun parseStrictJson(text: String): JsonElement? {
-    val root = try {
-        Json.parseToJsonElement(text)
-    } catch (_: SerializationException) {
-        return null
-    }
+    val root =
+        try {
+            Json.parseToJsonElement(text)
+        } catch (_: SerializationException) {
+            return null
+        }
     // The kotlinx JSON tree accepts some unquoted values as JsonPrimitive.
     // Validate those lexemes before letting them bypass repair.
     val pending = ArrayDeque<JsonElement>()
     pending.add(root)
     while (pending.isNotEmpty()) {
         when (val value = pending.removeLast()) {
-            is JsonObject -> pending.addAll(value.values)
-            is JsonArray -> pending.addAll(value)
-            is JsonPrimitive -> if (!value.isString && value !== JsonNull &&
-                value.content != "true" && value.content != "false" && !jsonNumber.matches(value.content)
-            ) return null
+            is JsonObject -> {
+                pending.addAll(value.values)
+            }
+
+            is JsonArray -> {
+                pending.addAll(value)
+            }
+
+            is JsonPrimitive -> {
+                if (!value.isString && value !== JsonNull &&
+                    value.content != "true" && value.content != "false" && !jsonNumber.matches(value.content)
+                ) {
+                    return null
+                }
+            }
         }
     }
     return root
@@ -49,7 +60,11 @@ internal fun parseStrictJson(text: String): JsonElement? {
 
 internal fun cleanModelJson(text: String): String {
     val cleaned = thoughtBlock.replace(text, "").trim()
-    return jsonFence.matchEntire(cleaned)?.groupValues?.get(1)?.trim() ?: cleaned
+    return jsonFence
+        .matchEntire(cleaned)
+        ?.groupValues
+        ?.get(1)
+        ?.trim() ?: cleaned
 }
 
 internal fun repairModelJson(text: String): JsonElement? =
@@ -59,7 +74,9 @@ internal fun repairModelJson(text: String): JsonElement? =
         null
     }
 
-private class RepairParser(private val source: String) {
+private class RepairParser(
+    private val source: String,
+) {
     private var cursor = 0
     private val current get() = source.getOrNull(cursor)
 
@@ -69,11 +86,12 @@ private class RepairParser(private val source: String) {
         while (cursor < source.length) {
             skipTrivia()
             val start = cursor
-            val value = when (current) {
-                '{', '[' -> readValue(0)
-                '(' -> if (looksLikeParenthesizedValue()) readValue(0) else null
-                else -> null
-            }
+            val value =
+                when (current) {
+                    '{', '[' -> readValue(0)
+                    '(' -> if (looksLikeParenthesizedValue()) readValue(0) else null
+                    else -> null
+                }
             if (value != null) {
                 if (!commaSeparated && values.lastOrNull()?.let { sameShape(it, value) } == true) {
                     values[values.lastIndex] = value
@@ -93,20 +111,28 @@ private class RepairParser(private val source: String) {
         }
     }
 
-    private fun readValue(depth: Int, closing: Char? = null): JsonElement {
+    private fun readValue(
+        depth: Int,
+        closing: Char? = null,
+    ): JsonElement {
         require(depth < MAX_NESTING) { "JSON repair nesting exceeds $MAX_NESTING levels" }
         skipTrivia()
         return when (val char = current) {
             '{' -> {
                 cursor++
                 skipTrivia()
-                if (current == '}' || current == null || looksLikeMember(cursor)) readObject(depth + 1)
-                else readArray('}', depth + 1)
+                if (current == '}' || current == null || looksLikeMember(cursor)) {
+                    readObject(depth + 1)
+                } else {
+                    readArray('}', depth + 1)
+                }
             }
+
             '[' -> {
                 cursor++
                 readArray(']', depth + 1)
             }
+
             '(' -> {
                 cursor++
                 val result = readArray(')', depth + 1)
@@ -115,8 +141,14 @@ private class RepairParser(private val source: String) {
                 while (source.getOrNull(previous)?.isWhitespace() == true) previous--
                 if (result.size == 1 && source.getOrNull(previous) != ',') result.single() else result
             }
-            in quotes.keys -> JsonPrimitive(readQuoted(requireNotNull(char), closing = closing))
-            else -> readBare(closing)
+
+            in quotes.keys -> {
+                JsonPrimitive(readQuoted(requireNotNull(char), closing = closing))
+            }
+
+            else -> {
+                readBare(closing)
+            }
         }
     }
 
@@ -131,26 +163,33 @@ private class RepairParser(private val source: String) {
             skipTrivia()
             if (current == ':' || current == '=') cursor++
             skipTrivia()
-            entries[name] = if (current == null || atAny(",;}]") || current == ')') {
-                JsonPrimitive("")
-            } else {
-                readValue(depth, '}')
-            }
+            entries[name] =
+                if (current == null || atAny(",;}]") || current == ')') {
+                    JsonPrimitive("")
+                } else {
+                    readValue(depth, '}')
+                }
             if (cursor == start) cursor++
         }
         if (current == '}') cursor++
         return JsonObject(entries)
     }
 
-    private fun readArray(closing: Char, depth: Int): JsonArray {
+    private fun readArray(
+        closing: Char,
+        depth: Int,
+    ): JsonArray {
         val entries = mutableListOf<JsonElement>()
         while (true) {
             skipSeparators()
             if (current == closing || current == null || atAny("]})")) break
             val start = cursor
             val item = if (closing == ']' && looksLikeMember(cursor)) readObject(depth) else readValue(depth, closing)
-            if (cursor == start) cursor++
-            else if (item != JsonPrimitive("...")) entries.add(item)
+            if (cursor == start) {
+                cursor++
+            } else if (item != JsonPrimitive("...")) {
+                entries.add(item)
+            }
         }
         if (current == closing) cursor++
         return JsonArray(entries)
@@ -162,8 +201,13 @@ private class RepairParser(private val source: String) {
         return source.substring(start, cursor).trim()
     }
 
-    private fun readQuoted(opening: Char, key: Boolean = false, closing: Char? = null): String {
+    private fun readQuoted(
+        opening: Char,
+        key: Boolean = false,
+        closing: Char? = null,
+    ): String {
         val quote = quotes.getValue(opening)
+        var nextQuote = -2
         cursor++
         return buildString {
             while (cursor < source.length) {
@@ -172,10 +216,15 @@ private class RepairParser(private val source: String) {
                     cursor++
                     break
                 }
-                if (!key && char == closing && source.indexOf(quote, cursor + 1) < 0) break
+                if (!key && char == closing) {
+                    if (nextQuote != -1 && nextQuote <= cursor) nextQuote = source.indexOf(quote, cursor + 1)
+                    if (nextQuote == -1) break
+                }
                 if (!key && closing == '}' && char in ",\n" && looksLikeMember(cursor + 1, quotedOnly = true) &&
                     hasUnclosedStringBeforeMember(quote)
-                ) break
+                ) {
+                    break
+                }
                 cursor++
                 when (char) {
                     '\\' -> append(readEscape())
@@ -185,7 +234,10 @@ private class RepairParser(private val source: String) {
         }
     }
 
-    private fun endsQuotedValue(key: Boolean, closing: Char?): Boolean {
+    private fun endsQuotedValue(
+        key: Boolean,
+        closing: Char?,
+    ): Boolean {
         val next = afterWhitespace(cursor + 1)
         val char = source.getOrNull(next) ?: return true
         if (key) return char == ':' || char == '=' || char in ",;}]"
@@ -204,21 +256,44 @@ private class RepairParser(private val source: String) {
         val escaped = current ?: return "\\"
         cursor++
         return when (escaped) {
-            'b' -> "\b"
-            'f' -> "\u000c"
-            'n' -> "\n"
-            'r' -> "\r"
-            't' -> "\t"
-            '"', '\'', '\\', '/' -> escaped.toString()
+            'b' -> {
+                "\b"
+            }
+
+            'f' -> {
+                "\u000c"
+            }
+
+            'n' -> {
+                "\n"
+            }
+
+            'r' -> {
+                "\r"
+            }
+
+            't' -> {
+                "\t"
+            }
+
+            '"', '\'', '\\', '/' -> {
+                escaped.toString()
+            }
+
             'u' -> {
                 val hex = source.getOrNull(cursor + 3)?.let { source.substring(cursor, cursor + 4) }
                 val value = hex?.toIntOrNull(16)
-                if (value == null) "\\u" else {
+                if (value == null) {
+                    "\\u"
+                } else {
                     cursor += 4
                     value.toChar().toString()
                 }
             }
-            else -> "\\$escaped"
+
+            else -> {
+                "\\$escaped"
+            }
         }
     }
 
@@ -238,17 +313,30 @@ private class RepairParser(private val source: String) {
         return asLiteral(text) ?: JsonPrimitive(text)
     }
 
-    private fun asLiteral(text: String): JsonElement? = when (text.lowercase()) {
-        "true" -> JsonPrimitive(true)
-        "false" -> JsonPrimitive(false)
-        "null" -> JsonNull
-        else -> {
-            val cleaned = text.replace("_", "")
-            if (!numberLike.matches(cleaned)) null else runCatching { JsonPrimitive(BigDecimal(cleaned)) }.getOrNull()
-        }
-    }
+    private fun asLiteral(text: String): JsonElement? =
+        when (text.lowercase()) {
+            "true" -> {
+                JsonPrimitive(true)
+            }
 
-    private fun looksLikeMember(offset: Int, quotedOnly: Boolean = false): Boolean {
+            "false" -> {
+                JsonPrimitive(false)
+            }
+
+            "null" -> {
+                JsonNull
+            }
+
+            else -> {
+                val cleaned = text.replace("_", "")
+                if (!numberLike.matches(cleaned)) null else runCatching { JsonPrimitive(BigDecimal(cleaned)) }.getOrNull()
+            }
+        }
+
+    private fun looksLikeMember(
+        offset: Int,
+        quotedOnly: Boolean = false,
+    ): Boolean {
         var index = afterWhitespace(offset)
         val first = source.getOrNull(index) ?: return false
         val quote = quotes[first]
@@ -289,11 +377,15 @@ private class RepairParser(private val source: String) {
                     val end = source.indexOf("*/", cursor + 2)
                     cursor = if (end < 0) source.length else end + 2
                 }
+
                 source.startsWith("//", cursor) || current == '#' -> {
                     val end = source.indexOf('\n', cursor)
                     cursor = if (end < 0) source.length else end + 1
                 }
-                else -> return
+
+                else -> {
+                    return
+                }
             }
         }
     }
@@ -306,19 +398,32 @@ private class RepairParser(private val source: String) {
         return index
     }
 
-    private fun sameShape(left: JsonElement, right: JsonElement): Boolean = when (left) {
-        is JsonObject -> right is JsonObject && left.keys == right.keys &&
-            left.all { (key, value) -> sameShape(value, right.getValue(key)) }
-        is JsonArray -> right is JsonArray && left.size == right.size &&
-            left.indices.all { sameShape(left[it], right[it]) }
-        is JsonPrimitive -> right is JsonPrimitive && scalarKind(left) == scalarKind(right)
-    }
+    private fun sameShape(
+        left: JsonElement,
+        right: JsonElement,
+    ): Boolean =
+        when (left) {
+            is JsonObject -> {
+                right is JsonObject && left.keys == right.keys &&
+                    left.all { (key, value) -> sameShape(value, right.getValue(key)) }
+            }
 
-    private fun scalarKind(value: JsonPrimitive): String = when {
-        value === JsonNull -> "null"
-        value.isString -> "string"
-        value.content == "true" || value.content == "false" -> "bool"
-        value.content.any { it in ".eE" } -> "decimal"
-        else -> "integer"
-    }
+            is JsonArray -> {
+                right is JsonArray && left.size == right.size &&
+                    left.indices.all { sameShape(left[it], right[it]) }
+            }
+
+            is JsonPrimitive -> {
+                right is JsonPrimitive && scalarKind(left) == scalarKind(right)
+            }
+        }
+
+    private fun scalarKind(value: JsonPrimitive): String =
+        when {
+            value === JsonNull -> "null"
+            value.isString -> "string"
+            value.content == "true" || value.content == "false" -> "bool"
+            value.content.any { it in ".eE" } -> "decimal"
+            else -> "integer"
+        }
 }

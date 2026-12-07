@@ -6,7 +6,9 @@ import lightrag.core.Constants
 import lightrag.operate.EntityExtractionResult
 import lightrag.operate.GraphMergeText
 import lightrag.operate.RelationExtractionResult
+import lightrag.operate.deleteLegacyRelationIndex
 import lightrag.operate.mergeNodesAndEdges
+import lightrag.operate.relationKey
 import lightrag.utils.computeMd5
 
 private const val MANIFEST = "document_contributions"
@@ -22,20 +24,42 @@ internal data class DocumentManifest(
 internal fun Map<String, Any>.withManifest(manifest: DocumentManifest): Map<String, Any> =
     this + (MANIFEST to Json.encodeToString(manifest))
 
-internal suspend fun StorageManager.writeManifest(docId: String, doc: Map<String, Any>, manifest: DocumentManifest) {
-    fullDocs.upsert(mapOf(docId to doc.withManifest(manifest)))
-    fullDocs.indexDoneCallback()
+internal suspend fun StorageManager.writeManifest(
+    docId: String,
+    doc: Map<String, Any>,
+    manifest: DocumentManifest,
+) {
+    val previous = fullDocs.getById(docId)
+    try {
+        fullDocs.upsert(mapOf(docId to doc.withManifest(manifest)))
+        fullDocs.indexDoneCallback()
+    } catch (e: Exception) {
+        if (previous != null) restoreAfterFailure(e) { fullDocs.upsert(mapOf(docId to previous)) }
+        throw e
+    }
 }
 
 internal fun Map<String, Any>.manifest(): DocumentManifest? =
-    (get(MANIFEST) as? String)?.let { Json.decodeFromString<DocumentManifest>(it) }
+    (get(MANIFEST) as? String)?.let {
+        val stored = Json.decodeFromString<DocumentManifest>(it)
+        stored.copy(
+            edges =
+                stored.edges.values
+                    .flatten()
+                    .groupBy { edge -> relationKey(edge.srcId, edge.tgtId) },
+        )
+    }
 
-internal suspend fun StorageManager.purgeDocument(docId: String, summary: GraphMergeText? = null): Map<String, String> {
+internal suspend fun StorageManager.purgeDocument(
+    docId: String,
+    summary: GraphMergeText? = null,
+): Map<String, String> {
     val doc = fullDocs.getById(docId)
     val status = docStatusStorage.getById(docId)
     if (doc == null && status == null) return mapOf("status" to "not_found", "doc_id" to docId)
-    val manifest = doc?.manifest()
-        ?: return mapOf("status" to "conflict", "doc_id" to docId, "message" to "Document contribution manifest is missing")
+    val manifest =
+        doc?.manifest()
+            ?: return mapOf("status" to "conflict", "doc_id" to docId, "message" to "Document contribution manifest is missing")
 
     if (!manifest.graphPurged) {
         try {
@@ -58,36 +82,62 @@ internal suspend fun StorageManager.purgeDocument(docId: String, summary: GraphM
     textChunks.indexDoneCallback()
     docStatusStorage.delete(listOf(docId))
     docStatusStorage.indexDoneCallback()
-    fullDocs.delete(listOf(docId))
-    fullDocs.indexDoneCallback()
+    try {
+        fullDocs.delete(listOf(docId))
+        fullDocs.indexDoneCallback()
+    } catch (e: Exception) {
+        restoreAfterFailure(e) { fullDocs.upsert(mapOf(docId to doc.withManifest(manifest.copy(graphPurged = true)))) }
+        throw e
+    }
     return mapOf("status" to "success", "doc_id" to docId)
 }
 
-private class MissingContributionException(message: String) : IllegalStateException(message)
+private suspend fun restoreAfterFailure(
+    failure: Exception,
+    restore: suspend () -> Unit,
+) {
+    kotlinx.coroutines.withContext(kotlinx.coroutines.NonCancellable) {
+        runCatching { restore() }.exceptionOrNull()?.let {
+            if (it !== failure) failure.addSuppressed(it)
+        }
+    }
+}
 
-private suspend fun StorageManager.purgeGraph(manifest: DocumentManifest, summary: GraphMergeText?) {
+private class MissingContributionException(
+    message: String,
+) : IllegalStateException(message)
+
+private suspend fun StorageManager.purgeGraph(
+    manifest: DocumentManifest,
+    summary: GraphMergeText?,
+) {
     val graph = chunkEntityRelationGraph
     val removedIds = manifest.chunks.toSet()
     val ownerByChunk = mutableMapOf<String, DocumentManifest>()
-    suspend fun owner(id: String): DocumentManifest = ownerByChunk[id] ?: run {
-        val docId = textChunks.getById(id)?.get("full_doc_id") as? String
-        val owner = docId?.let { fullDocs.getById(it)?.manifest() }
-            ?: throw MissingContributionException("Missing surviving graph contribution for chunk $id")
-        ownerByChunk[id] = owner
-        owner
-    }
+
+    suspend fun owner(id: String): DocumentManifest =
+        ownerByChunk[id] ?: run {
+            val docId = textChunks.getById(id)?.get("full_doc_id") as? String
+            val owner =
+                docId?.let { fullDocs.getById(it)?.manifest() }
+                    ?: throw MissingContributionException("Missing surviving graph contribution for chunk $id")
+            ownerByChunk[id] = owner
+            owner
+        }
 
     // Admin rename/merge can move graph records without updating older manifests.
     // Refuse such a purge before removing any carrier.
     if (removedIds.isNotEmpty()) {
-        val nodeMoved = graph.getAllNodes().any { node ->
-            node.realSources().any { it in removedIds } && (node["entity_id"] ?: node["id"]) !in manifest.nodes
-        }
-        val edgeMoved = graph.getAllEdges().any { edge ->
-            val endpoints = listOf(edge["source"], edge["target"]).filterIsInstance<String>()
-            edge.realSources().any { it in removedIds } &&
-                (endpoints.size != 2 || endpoints.sorted().joinToString("#") !in manifest.edges)
-        }
+        val nodeMoved =
+            graph.getAllNodes().any { node ->
+                node.realSources().any { it in removedIds } && (node["entity_id"] ?: node["id"]) !in manifest.nodes
+            }
+        val edgeMoved =
+            graph.getAllEdges().any { edge ->
+                val endpoints = listOf(edge["source"], edge["target"]).filterIsInstance<String>()
+                edge.realSources().any { it in removedIds } &&
+                    (endpoints.size != 2 || relationKey(endpoints[0], endpoints[1]) !in manifest.edges)
+            }
         if (nodeMoved || edgeMoved) throw MissingContributionException("Graph contributions changed since ingestion")
     }
 
@@ -100,11 +150,12 @@ private suspend fun StorageManager.purgeGraph(manifest: DocumentManifest, summar
         if (remaining.isEmpty()) {
             if (node == null || node.realSources().any { it in removedIds }) obsoleteNodes.add(name)
         } else {
-            survivingNodes[name] = remaining.flatMap { id ->
-                owner(id).nodes[name].orEmpty().filter { it.sourceId == id }.ifEmpty {
-                    throw MissingContributionException("Missing entity contribution for $name in chunk $id")
+            survivingNodes[name] =
+                remaining.flatMap { id ->
+                    owner(id).nodes[name].orEmpty().filter { it.sourceId == id }.ifEmpty {
+                        throw MissingContributionException("Missing entity contribution for $name in chunk $id")
+                    }
                 }
-            }
         }
     }
     val survivingEdges = mutableMapOf<String, List<RelationExtractionResult>>()
@@ -117,16 +168,23 @@ private suspend fun StorageManager.purgeGraph(manifest: DocumentManifest, summar
         if (remaining.isEmpty()) {
             if (edge == null || edge.realSources().any { it in removedIds }) obsoleteEdges.add(key to (src to tgt))
         } else {
-            survivingEdges[key] = remaining.flatMap { id ->
-                owner(id).edges[key].orEmpty().filter { it.sourceId == id }.ifEmpty {
-                    throw MissingContributionException("Missing relation contribution for $key in chunk $id")
+            survivingEdges[key] =
+                remaining.flatMap { id ->
+                    owner(id).edges[key].orEmpty().filter { it.sourceId == id }.ifEmpty {
+                        throw MissingContributionException("Missing relation contribution for $key in chunk $id")
+                    }
                 }
-            }
         }
     }
 
     mergeNodesAndEdges(
-        survivingNodes, survivingEdges, graph, entitiesVdb, relationshipsVdb, fullEntities, fullRelations,
+        survivingNodes,
+        survivingEdges,
+        graph,
+        entitiesVdb,
+        relationshipsVdb,
+        fullEntities,
+        fullRelations,
         mergeExisting = false,
         describe = { type, name, fragments ->
             summary?.describe(type, name, fragments) ?: fragments.joinToString(Constants.GRAPH_FIELD_SEP)
@@ -134,6 +192,7 @@ private suspend fun StorageManager.purgeGraph(manifest: DocumentManifest, summar
         embeddingContent = { summary?.forEmbedding(it) ?: it },
     )
     for ((key, pair) in obsoleteEdges) {
+        deleteLegacyRelationIndex(pair.first, pair.second, relationshipsVdb, fullRelations)
         relationshipsVdb.delete(listOf(computeMd5(key)))
         fullRelations.delete(listOf(key))
         graph.removeEdges(listOf(pair))
@@ -154,5 +213,8 @@ private suspend fun StorageManager.purgeGraph(manifest: DocumentManifest, summar
 }
 
 private fun Map<String, Any>?.realSources(): List<String> =
-    (this?.get("source_id") as? String).orEmpty().split(Constants.GRAPH_FIELD_SEP)
-        .filter { it.isNotEmpty() && it != "manual_creation" && it != "UNKNOWN" }.distinct()
+    (this?.get("source_id") as? String)
+        .orEmpty()
+        .split(Constants.GRAPH_FIELD_SEP)
+        .filter { it.isNotEmpty() && it != "manual_creation" && it != "UNKNOWN" }
+        .distinct()

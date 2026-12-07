@@ -10,6 +10,8 @@ import io.github.oshai.kotlinlogging.KotlinLogging
 import kotlinx.coroutines.flow.firstOrNull
 import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.flow.toList
+import kotlinx.serialization.json.Json
+import lightrag.core.Constants
 import lightrag.core.types.BaseGraphStorage
 import lightrag.core.types.KnowledgeGraph
 import org.bson.Document
@@ -110,11 +112,12 @@ class MongoGraphStorage(
      * @param targetNodeId The ID of the target node.
      * @return True if the edge exists, false otherwise.
      */
-    override suspend fun hasEdge(sourceNodeId: String, targetNodeId: String): Boolean =
-        edgesCollection.countDocuments(edgeFilter(sourceNodeId, targetNodeId)) > 0
+    override suspend fun hasEdge(
+        sourceNodeId: String,
+        targetNodeId: String,
+    ): Boolean = edgesCollection.countDocuments(edgeFilter(sourceNodeId, targetNodeId)) > 0
 
-    override suspend fun nodeDegree(nodeId: String): Int =
-        edgesCollection.countDocuments(incidentEdges(nodeId)).toInt()
+    override suspend fun nodeDegree(nodeId: String): Int = edgesCollection.countDocuments(incidentEdges(nodeId)).toInt()
 
     /**
      * Gets the degree of an edge.
@@ -158,13 +161,21 @@ class MongoGraphStorage(
      * @param targetNodeId The ID of the target node.
      * @return A map representing the edge.
      */
-    override suspend fun getEdge(sourceNodeId: String, targetNodeId: String): Map<String, String>? =
-        edgesCollection.find(edgeFilter(sourceNodeId, targetNodeId)).firstOrNull()?.let { doc ->
-            doc.edgeProperties().entries.associate { (key, value) -> key to value.toString() }
-        }
+    override suspend fun getEdge(
+        sourceNodeId: String,
+        targetNodeId: String,
+    ): Map<String, String>? =
+        edgesCollection
+            .find(edgeFilter(sourceNodeId, targetNodeId))
+            .toList()
+            .let { edgePayload(sourceNodeId, targetNodeId, it) }
 
     override suspend fun getNodeEdges(sourceNodeId: String): List<Pair<String, String>> =
-        edgesCollection.find(incidentEdges(sourceNodeId)).toList().mapNotNull { it.endpoints() }
+        edgesCollection
+            .find(incidentEdges(sourceNodeId))
+            .toList()
+            .mapNotNull { it.endpoints() }
+            .distinct()
 
     /**
      * Upserts a node.
@@ -199,11 +210,16 @@ class MongoGraphStorage(
         edgeData: Map<String, String>,
     ) {
         val (src, tgt) = listOf(sourceNodeId, targetNodeId).sorted()
-        val doc = Document(edgeData - setOf("_id", "target_id", "source", "target"))
-            .append("src_id", src)
-            .append("tgt_id", tgt)
-            .append("type", "edge")
-        edgesCollection.replaceOne(edgeFilter(src, tgt), doc, ReplaceOptions().upsert(true))
+        val doc =
+            Document(edgeData - setOf("_id", "target_id", "source", "target"))
+                .append("src_id", src)
+                .append("tgt_id", tgt)
+                .append("type", "edge")
+        val id = edgeDocumentId(src, tgt)
+        edgesCollection.replaceOne(Filters.eq("_id", id), doc.append("_id", id), ReplaceOptions().upsert(true))
+        // Keep the canonical row if legacy cleanup is interrupted. Reads prefer it,
+        // and the next upsert repeats cleanup without creating another canonical row.
+        edgesCollection.deleteMany(Filters.and(edgeFilter(src, tgt), Filters.ne("_id", id)))
     }
 
     /**
@@ -280,11 +296,46 @@ class MongoGraphStorage(
      * @return A list of all edges.
      */
     override suspend fun getAllEdges(): List<Map<String, Any>> =
-        edgesCollection.find(Filters.eq("type", "edge")).toList().mapNotNull { doc ->
-            doc.endpoints()?.let { (src, tgt) -> doc.edgeProperties() + mapOf("source" to src, "target" to tgt) }
-        }
+        edgesCollection
+            .find(Filters.eq("type", "edge"))
+            .toList()
+            .filter { it.endpoints() != null }
+            .groupBy { checkNotNull(it.endpoints()) }
+            .map { (pair, rows) ->
+                val (src, tgt) = pair
+                edgePayload(src, tgt, rows).orEmpty() + mapOf("source" to src, "target" to tgt)
+            }
 
-    private fun edgeFilter(src: String, tgt: String): Bson =
+    private fun edgePayload(
+        src: String,
+        tgt: String,
+        rows: List<Document>,
+    ): Map<String, String>? {
+        val id = edgeDocumentId(src, tgt)
+        val canonical = rows.firstOrNull { it["_id"] == id }
+        if (canonical != null) return canonical.edgeProperties().mapValues { it.value.toString() }
+
+        val legacy = rows.sortedBy { it["_id"].toString() }.map { it.edgeProperties().mapValues { entry -> entry.value.toString() } }
+        val first = legacy.firstOrNull() ?: return null
+        if (legacy.size == 1) return first
+        // Preserve each legacy row's attribution when the next write replaces the pair.
+        val combined = first.toMutableMap()
+        for (field in listOf("source_id", "file_path", "description")) {
+            val values = legacy.mapNotNull { it[field] }.flatMap { it.split(Constants.GRAPH_FIELD_SEP) }.filter { it.isNotEmpty() }
+            if (values.isNotEmpty()) combined[field] = values.distinct().joinToString(Constants.GRAPH_FIELD_SEP)
+        }
+        return combined
+    }
+
+    private fun edgeDocumentId(
+        src: String,
+        tgt: String,
+    ): String = "edge:" + Json.encodeToString(listOf(src, tgt).sorted())
+
+    private fun edgeFilter(
+        src: String,
+        tgt: String,
+    ): Bson =
         Filters.and(
             Filters.eq("type", "edge"),
             Filters.or(
@@ -306,7 +357,12 @@ class MongoGraphStorage(
             ),
         )
 
-    private fun matchingEndpoints(source: String, target: String, src: String, tgt: String): Bson =
+    private fun matchingEndpoints(
+        source: String,
+        target: String,
+        src: String,
+        tgt: String,
+    ): Bson =
         Filters.or(
             Filters.and(Filters.eq(source, src), Filters.eq(target, tgt)),
             Filters.and(Filters.eq(source, tgt), Filters.eq(target, src)),
@@ -315,7 +371,7 @@ class MongoGraphStorage(
     private fun Document.endpoints(): Pair<String, String>? {
         val source = getString("src_id") ?: getString("source_id") ?: return null
         val target = getString("tgt_id") ?: getString("target_id") ?: return null
-        return source to target
+        return if (source <= target) source to target else target to source
     }
 
     private fun Document.edgeProperties(): Map<String, Any> {

@@ -1,12 +1,15 @@
 package lightrag.services
 
 import dev.langchain4j.model.embedding.EmbeddingModel
+import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
+import kotlinx.coroutines.withContext
 import lightrag.core.AddonConfig
 import lightrag.core.types.BaseGraphStorage
 import lightrag.core.types.BaseKVStorage
 import lightrag.core.types.BaseVectorStorage
+import lightrag.core.types.DocStatus
 import lightrag.core.types.DocStatusStorage
 import lightrag.core.types.StorageNameSpace
 import lightrag.kg.json.JsonDocStatusStorage
@@ -46,28 +49,37 @@ class StorageManager(
     internal val documentWriteLock = Mutex()
 
     init {
-        require(workspace.isEmpty() || workspace.matches(Regex("[A-Za-z][A-Za-z0-9_]*"))) {
-            "Workspace must start with a letter and contain only letters, digits, and underscores"
+        require(workspace.isEmpty() || workspace.matches(Regex("[A-Za-z](?:[A-Za-z0-9_]*[A-Za-z0-9])?"))) {
+            "Workspace must start with a letter and contain only letters, digits, and interior underscores"
         }
     }
 
-    private val backendWorkspace = workspace.ifEmpty { "default" }
+    // Existing unscoped stores used "default". The reserved prefix cannot be supplied as a workspace.
+    private val backendWorkspace =
+        when (workspace) {
+            "" -> "default"
+            "default" -> "_default"
+            else -> workspace
+        }
     private val storageDir = if (workspace.isEmpty()) File(workingDir) else File(workingDir, workspace)
-    private val settings = globalConfig + ("working_dir" to storageDir.path) +
-        if (workspace.isEmpty()) emptyMap() else mapOf("workspace" to workspace)
+    private val settings =
+        globalConfig + ("working_dir" to storageDir.path) +
+            if (workspace.isEmpty()) emptyMap() else mapOf("workspace" to workspace)
     private val fileSettings = mapOf("working_dir" to storageDir.path)
 
-    private fun createKv(namespace: String): BaseKVStorage = when (kvStorageName) {
-        "JsonKVStorage" -> JsonKVStorage(namespace, backendWorkspace, fileSettings, embeddingModel)
-        "Neo4jKVStorage" -> Neo4jKVStorage(namespace, backendWorkspace, settings, embeddingModel)
-        else -> throw IllegalArgumentException("Unknown KV storage: $kvStorageName")
-    }
+    private fun createKv(namespace: String): BaseKVStorage =
+        when (kvStorageName) {
+            "JsonKVStorage" -> JsonKVStorage(namespace, backendWorkspace, fileSettings, embeddingModel)
+            "Neo4jKVStorage" -> Neo4jKVStorage(namespace, backendWorkspace, settings, embeddingModel)
+            else -> throw IllegalArgumentException("Unknown KV storage: $kvStorageName")
+        }
 
-    val docStatusStorage: DocStatusStorage = docStatusStorageOverride ?: when (docStatusStorageName) {
-        "JsonDocStatusStorage" -> JsonDocStatusStorage("doc_status", backendWorkspace, fileSettings, embeddingModel)
-        "Neo4jDocStatusStorage" -> Neo4jDocStatusStorage("doc_status", backendWorkspace, settings, embeddingModel)
-        else -> throw IllegalArgumentException("Unknown document-status storage: $docStatusStorageName")
-    }
+    val docStatusStorage: DocStatusStorage =
+        docStatusStorageOverride ?: when (docStatusStorageName) {
+            "JsonDocStatusStorage" -> JsonDocStatusStorage("doc_status", backendWorkspace, fileSettings, embeddingModel)
+            "Neo4jDocStatusStorage" -> Neo4jDocStatusStorage("doc_status", backendWorkspace, settings, embeddingModel)
+            else -> throw IllegalArgumentException("Unknown document-status storage: $docStatusStorageName")
+        }
     val fullDocs: BaseKVStorage = fullDocsStorageOverride ?: createKv("full_docs")
     val textChunks: BaseKVStorage = textChunksStorageOverride ?: createKv("text_chunks")
     val fullEntities: BaseKVStorage = fullEntitiesStorageOverride ?: createKv("full_entities")
@@ -112,7 +124,9 @@ class StorageManager(
                 )
             }
 
-            else -> throw IllegalArgumentException("Unknown vector storage: $vectorStorageName")
+            else -> {
+                throw IllegalArgumentException("Unknown vector storage: $vectorStorageName")
+            }
         }
 
     /**
@@ -146,17 +160,42 @@ class StorageManager(
 
      */
 
-    val chunkEntityRelationGraph: BaseGraphStorage = when (graphStorageName) {
-        "MongoGraphStorage" -> MongoGraphStorage("chunk_entity_relation_graph", settings, embeddingModel)
-        "Neo4jGraphStorage" -> Neo4jGraphStorage("chunk_entity_relation_graph", settings, embeddingModel)
-        "InMemoryGraphStorage" -> InMemoryGraphStorage(
-            "chunk_entity_relation_graph",
-            backendWorkspace,
-            fileSettings,
-            embeddingModel,
-        )
-        else -> throw IllegalArgumentException("Unknown graph storage: $graphStorageName")
-    }
+    val chunkEntityRelationGraph: BaseGraphStorage =
+        when (graphStorageName) {
+            "MongoGraphStorage" -> {
+                MongoGraphStorage("chunk_entity_relation_graph", settings, embeddingModel)
+            }
+
+            "Neo4jGraphStorage" -> {
+                Neo4jGraphStorage(
+                    "chunk_entity_relation_graph",
+                    settings,
+                    embeddingModel,
+                    workspace.takeIf { it.isNotEmpty() }?.let {
+                        if (it ==
+                            "base"
+                        ) {
+                            "_base"
+                        } else {
+                            it
+                        }
+                    },
+                )
+            }
+
+            "InMemoryGraphStorage" -> {
+                InMemoryGraphStorage(
+                    "chunk_entity_relation_graph",
+                    backendWorkspace,
+                    fileSettings,
+                    embeddingModel,
+                )
+            }
+
+            else -> {
+                throw IllegalArgumentException("Unknown graph storage: $graphStorageName")
+            }
+        }
 
     /**
 
@@ -182,40 +221,91 @@ class StorageManager(
 
     val graphStorage: BaseGraphStorage = chunkEntityRelationGraph
 
-    private val storages: List<StorageNameSpace> = listOfNotNull(
-        fullDocs, textChunks, fullEntities, fullRelations, chunkEntityRelationGraph,
-        chunksVdb, entitiesVdb, relationshipsVdb, docStatusStorage, llmCache,
-    ).distinct()
+    private val storages: List<StorageNameSpace> =
+        listOfNotNull(
+            fullDocs,
+            textChunks,
+            fullEntities,
+            fullRelations,
+            chunkEntityRelationGraph,
+            chunksVdb,
+            entitiesVdb,
+            relationshipsVdb,
+            docStatusStorage,
+            llmCache,
+        ).distinct()
 
-    suspend fun initialize() {
-        storages.forEach { it.initialize() }
+    suspend fun initialize(resetStorage: Boolean = false) {
+        val opened = mutableListOf<StorageNameSpace>()
+        try {
+            for (storage in storages) {
+                opened.add(storage)
+                if (resetStorage && storage is JsonDocStatusStorage) continue
+                storage.initialize()
+            }
+            if (!resetStorage) {
+                val interrupted = docStatusStorage.getDocsByStatus(DocStatus.PROCESSING)
+                if (interrupted.isNotEmpty()) {
+                    docStatusStorage.upsert(
+                        interrupted.mapValues {
+                            mapOf("status" to DocStatus.FAILED.value, "error_msg" to "Processing interrupted")
+                        },
+                    )
+                    docStatusStorage.indexDoneCallback()
+                }
+            }
+        } catch (failure: Throwable) {
+            withContext(NonCancellable) {
+                for (storage in opened.asReversed()) {
+                    runCatching { storage.finalize() }.exceptionOrNull()?.let {
+                        if (it !== failure) failure.addSuppressed(it)
+                    }
+                }
+            }
+            throw failure
+        }
     }
 
     suspend fun persist() {
         storages.forEach { it.indexDoneCallback() }
     }
 
-    suspend fun close() = documentWriteLock.withLock {
-        var failure = runCatching { persist() }.exceptionOrNull()
-        for (storage in storages.asReversed()) {
-            val closeError = runCatching { storage.finalize() }.exceptionOrNull() ?: continue
-            if (failure == null) failure = closeError else failure.addSuppressed(closeError)
-        }
-        failure?.let { throw it }
-        Unit
-    }
+    suspend fun close() =
+        documentWriteLock.withLock {
+            var failure: Throwable? = null
 
-    suspend fun drop(): Map<String, Map<String, String>> = documentWriteLock.withLock {
-        mapOf(
-            "doc_status" to docStatusStorage.drop(),
-            "full_docs" to fullDocs.drop(),
-            "text_chunks" to textChunks.drop(),
-            "full_entities" to fullEntities.drop(),
-            "full_relations" to fullRelations.drop(),
-            "graph" to chunkEntityRelationGraph.drop(),
-            "chunks_vdb" to chunksVdb.drop(),
-            "entities_vdb" to entitiesVdb.drop(),
-            "relationships_vdb" to relationshipsVdb.drop(),
-        ) + (llmCache?.let { mapOf("llm_response_cache" to it.drop()) } ?: emptyMap())
-    }
+            fun collect(error: Throwable) {
+                val first = failure
+                if (first == null) {
+                    failure = error
+                } else if (first !== error) {
+                    first.addSuppressed(error)
+                }
+            }
+            withContext(NonCancellable) {
+                for (storage in storages) {
+                    runCatching { storage.indexDoneCallback() }.exceptionOrNull()?.let(::collect)
+                }
+                for (storage in storages.asReversed()) {
+                    runCatching { storage.finalize() }.exceptionOrNull()?.let(::collect)
+                }
+            }
+            failure?.let { throw it }
+            Unit
+        }
+
+    suspend fun drop(): Map<String, Map<String, String>> =
+        documentWriteLock.withLock {
+            mapOf(
+                "doc_status" to docStatusStorage.drop(),
+                "full_docs" to fullDocs.drop(),
+                "text_chunks" to textChunks.drop(),
+                "full_entities" to fullEntities.drop(),
+                "full_relations" to fullRelations.drop(),
+                "graph" to chunkEntityRelationGraph.drop(),
+                "chunks_vdb" to chunksVdb.drop(),
+                "entities_vdb" to entitiesVdb.drop(),
+                "relationships_vdb" to relationshipsVdb.drop(),
+            ) + (llmCache?.let { mapOf("llm_response_cache" to it.drop()) } ?: emptyMap())
+        }
 }

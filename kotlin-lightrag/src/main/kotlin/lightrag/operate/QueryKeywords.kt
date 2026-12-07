@@ -12,17 +12,17 @@ import kotlinx.serialization.json.Json
 import kotlinx.serialization.json.JsonArray
 import kotlinx.serialization.json.JsonObject
 import kotlinx.serialization.json.JsonPrimitive
+import kotlinx.serialization.json.add
 import kotlinx.serialization.json.buildJsonArray
 import kotlinx.serialization.json.buildJsonObject
-import kotlinx.serialization.json.add
 import kotlinx.serialization.json.put
 import lightrag.core.QueryParam
 import lightrag.core.types.BaseKVStorage
 import lightrag.utils.Prompts
 import lightrag.utils.cleanModelJson
+import lightrag.utils.computeMd5
 import lightrag.utils.parseStrictJson
 import lightrag.utils.repairModelJson
-import lightrag.utils.computeMd5
 
 private val logger = KotlinLogging.logger {}
 private val keywordSeparators = Regex("[,;\\n]+")
@@ -35,37 +35,66 @@ internal class QueryKeywords(
     private val cache: BaseKVStorage?,
     private val config: Map<String, Any?>,
 ) {
-    suspend fun resolve(query: String, param: QueryParam): Pair<List<String>, List<String>> {
+    suspend fun resolve(
+        query: String,
+        param: QueryParam,
+    ): Pair<List<String>, List<String>> {
         val explicit = param.hlKeywords.cleanedKeywords() to param.llKeywords.cleanedKeywords()
         if (explicit.first.isNotEmpty() || explicit.second.isNotEmpty()) return explicit
 
         val language = config["language"] as? String ?: "English"
         val examples = config["keyword_examples"] as? String ?: Prompts.KEYWORDS_EXTRACTION_EXAMPLES.joinToString("\n")
-        val prompt = renderQueryTemplate(Prompts.KEYWORD_EXPANSION_PROMPT, mapOf(
-            "query" to query, "language" to language, "examples" to examples,
-        ))
+        val prompt =
+            renderQueryTemplate(
+                Prompts.KEYWORD_EXPANSION_PROMPT,
+                mapOf(
+                    "query" to query,
+                    "language" to language,
+                    "examples" to examples,
+                ),
+            )
         val extractor = config["keyword_model_func"] as? ChatModel ?: model
-        val identity = config["keyword_model_id"] as? String
-            ?: runCatching { extractor.defaultRequestParameters().modelName() }.getOrNull()
-            ?: extractor.javaClass.name
+        val identity =
+            config["keyword_model_id"] as? String
+                ?: runCatching { extractor.defaultRequestParameters().modelName() }.getOrNull()
+                ?: extractor.javaClass.name
         val key = "keywords_${computeMd5(Json.encodeToString(listOf(param.mode, identity, prompt)))}"
         val enabledCache = cache?.takeIf { config["enable_llm_cache"] == true }
         val cached = (enabledCache?.getById(key)?.get("content") as? String)?.let(::parseKeywordResponse)
         if (cached != null && (cached.first.isNotEmpty() || cached.second.isNotEmpty())) return cached
 
-        val response = extractor.chat(ChatRequest.builder().messages(UserMessage(prompt)).responseFormat(ResponseFormat.JSON).build())
+        val response =
+            try {
+                extractor.chat(
+                    ChatRequest
+                        .builder()
+                        .messages(UserMessage(prompt))
+                        .responseFormat(ResponseFormat.JSON)
+                        .build(),
+                )
+            } catch (e: kotlinx.coroutines.CancellationException) {
+                throw e
+            } catch (e: IllegalStateException) {
+                logger.warn(e) { "Keyword extraction failed; continuing without keywords" }
+                return emptyList<String>() to emptyList()
+            } catch (e: IllegalArgumentException) {
+                logger.warn(e) { "Keyword extraction failed; continuing without keywords" }
+                return emptyList<String>() to emptyList()
+            }
         val text = cleanModelJson(response.aiMessage()?.text().orEmpty())
-        val keywords = decodeKeywords(text) ?: run {
-            logger.warn { "Keyword extraction returned no readable keyword object" }
-            emptyList<String>() to emptyList()
-        }
+        val keywords =
+            decodeKeywords(text) ?: run {
+                logger.warn { "Keyword extraction returned no readable keyword object" }
+                emptyList<String>() to emptyList()
+            }
         if (enabledCache != null && response.finishReason() != FinishReason.LENGTH &&
             (keywords.first.isNotEmpty() || keywords.second.isNotEmpty())
         ) {
-            val content = buildJsonObject {
-                put("high_level_keywords", buildJsonArray { keywords.first.forEach { add(it) } })
-                put("low_level_keywords", buildJsonArray { keywords.second.forEach { add(it) } })
-            }
+            val content =
+                buildJsonObject {
+                    put("high_level_keywords", buildJsonArray { keywords.first.forEach { add(it) } })
+                    put("low_level_keywords", buildJsonArray { keywords.second.forEach { add(it) } })
+                }
             enabledCache.upsert(mapOf(key to mapOf("content" to content.toString(), "cache_type" to "keywords", "mode" to param.mode)))
         }
         return keywords
@@ -96,21 +125,34 @@ internal fun parseKeywordResponse(response: String): Pair<List<String>, List<Str
             continue
         }
         if (inString) {
-            if (escaped) escaped = false
-            else if (character == '\\') escaped = true
-            else if (character == '"') inString = false
-        } else when (character) {
-            '"' -> inString = true
-            '{' -> depth++
-            '}' -> {
-                depth--
-                if (depth != 0) continue
-                val data = try {
-                    keywordJson.parseToJsonElement(text.substring(start, index + 1)) as? JsonObject
-                } catch (_: SerializationException) {
-                    null
-                } ?: continue
-                keywordFields(data)?.let { return it }
+            if (escaped) {
+                escaped = false
+            } else if (character == '\\') {
+                escaped = true
+            } else if (character == '"') {
+                inString = false
+            }
+        } else {
+            when (character) {
+                '"' -> {
+                    inString = true
+                }
+
+                '{' -> {
+                    depth++
+                }
+
+                '}' -> {
+                    depth--
+                    if (depth != 0) continue
+                    val data =
+                        try {
+                            keywordJson.parseToJsonElement(text.substring(start, index + 1)) as? JsonObject
+                        } catch (_: SerializationException) {
+                            null
+                        } ?: continue
+                    keywordFields(data)?.let { return it }
+                }
             }
         }
     }
@@ -125,8 +167,9 @@ private fun keywordFields(value: Any?): Pair<List<String>, List<String>>? {
     return normalizedKeywords(high) to normalizedKeywords(low)
 }
 
-private fun normalizedKeywords(value: Any?): List<String> = when (value) {
-    is JsonArray -> value.mapNotNull { (it as? JsonPrimitive)?.takeIf(JsonPrimitive::isString)?.content }
-    is JsonPrimitive -> if (value.isString) value.content.split(keywordSeparators) else emptyList()
-    else -> emptyList()
-}.cleanedKeywords()
+private fun normalizedKeywords(value: Any?): List<String> =
+    when (value) {
+        is JsonArray -> value.mapNotNull { (it as? JsonPrimitive)?.takeIf(JsonPrimitive::isString)?.content }
+        is JsonPrimitive -> if (value.isString) value.content.split(keywordSeparators) else emptyList()
+        else -> emptyList()
+    }.cleanedKeywords()

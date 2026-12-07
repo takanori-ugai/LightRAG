@@ -53,12 +53,34 @@ class IngestionService(
     suspend fun insert(
         input: List<String>,
         fileSources: List<String>? = null,
-    ): String = storageManager.documentWriteLock.withLock {
-        val trackId = generateTrackId("insert")
-        pipelineEnqueueDocuments(input, trackId, fileSources)
-        documentProcessor.pipelineProcessEnqueueDocuments()
-        trackId
-    }
+    ): String =
+        storageManager.documentWriteLock.withLock {
+            val trackId = generateTrackId("insert")
+            pipelineEnqueueDocuments(input, trackId, fileSources)
+            documentProcessor.pipelineProcessEnqueueDocuments()
+            trackId
+        }
+
+    /** Grants one retry to each selected failed document. */
+    suspend fun retryFailedDocuments(docIds: Set<String>): Set<String> =
+        storageManager.documentWriteLock.withLock {
+            val failed = storageManager.docStatusStorage.getDocsByStatus(DocStatus.FAILED)
+            val retryable =
+                docIds.intersect(failed.keys).filterTo(mutableSetOf()) { id ->
+                    val doc = storageManager.fullDocs.getById(id)
+                    doc != null && doc.manifest()?.graphPurged != true
+                }
+            if (retryable.isNotEmpty()) {
+                storageManager.docStatusStorage.upsert(
+                    retryable.associateWith {
+                        mapOf("status" to DocStatus.PENDING.value, "error_msg" to "")
+                    },
+                )
+                storageManager.docStatusStorage.indexDoneCallback()
+                documentProcessor.pipelineProcessEnqueueDocuments()
+            }
+            retryable
+        }
 
     private suspend fun pipelineEnqueueDocuments(
         input: List<String>,
@@ -137,39 +159,44 @@ class IngestionService(
     /**
      * Rebuilds the derived storage if it is empty.
      */
-    suspend fun rebuildDerivedStorageIfEmpty() = storageManager.documentWriteLock.withLock {
-        val processedDocs = storageManager.docStatusStorage.getDocsByStatus(DocStatus.PROCESSED).keys.filter { docId ->
-            storageManager.fullDocs.getById(docId)?.manifest()?.graphPurged != true
-        }
-        val graphEmpty = storageManager.chunkEntityRelationGraph.getAllNodes().isEmpty()
-        val chunksEmpty = storageManager.textChunks.isEmpty()
+    suspend fun rebuildDerivedStorageIfEmpty() =
+        storageManager.documentWriteLock.withLock {
+            val processedDocs =
+                storageManager.docStatusStorage.getDocsByStatus(DocStatus.PROCESSED).keys.filter { docId ->
+                    storageManager.fullDocs
+                        .getById(docId)
+                        ?.manifest()
+                        ?.graphPurged != true
+                }
+            val graphEmpty = storageManager.chunkEntityRelationGraph.getAllNodes().isEmpty()
+            val chunksEmpty = storageManager.textChunks.isEmpty()
 
-        if (processedDocs.isEmpty() || (!graphEmpty && !chunksEmpty)) {
-            return@withLock
-        }
-
-        logger.warn { "Derived stores empty but processed docs exist. Rebuilding graph/vector/kvs from persisted full_docs." }
-
-        // Clear derived stores
-        storageManager.chunkEntityRelationGraph.drop()
-        storageManager.chunksVdb.drop()
-        storageManager.entitiesVdb.drop()
-        storageManager.relationshipsVdb.drop()
-        storageManager.fullEntities.drop()
-        storageManager.fullRelations.drop()
-        storageManager.textChunks.drop()
-
-        // Mark processed docs back to pending and re-run pipeline
-        val resetStatuses =
-            processedDocs.associateWith {
-                mapOf(
-                    "status" to DocStatus.PENDING.value,
-                    "updated_at" to Instant.now().toString(),
-                )
+            if (processedDocs.isEmpty() || (!graphEmpty && !chunksEmpty)) {
+                return@withLock
             }
-        storageManager.docStatusStorage.upsert(resetStatuses)
-        documentProcessor.pipelineProcessEnqueueDocuments()
-    }
+
+            logger.warn { "Derived stores empty but processed docs exist. Rebuilding graph/vector/kvs from persisted full_docs." }
+
+            // Clear derived stores
+            storageManager.chunkEntityRelationGraph.drop()
+            storageManager.chunksVdb.drop()
+            storageManager.entitiesVdb.drop()
+            storageManager.relationshipsVdb.drop()
+            storageManager.fullEntities.drop()
+            storageManager.fullRelations.drop()
+            storageManager.textChunks.drop()
+
+            // Mark processed docs back to pending and re-run pipeline
+            val resetStatuses =
+                processedDocs.associateWith {
+                    mapOf(
+                        "status" to DocStatus.PENDING.value,
+                        "updated_at" to Instant.now().toString(),
+                    )
+                }
+            storageManager.docStatusStorage.upsert(resetStatuses)
+            documentProcessor.pipelineProcessEnqueueDocuments()
+        }
 
     /**
      * Gets the processing status of the documents.

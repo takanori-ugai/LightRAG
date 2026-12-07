@@ -171,10 +171,9 @@ class JsonDocStatusStorage(
      */
     override suspend fun drop(): Map<String, String> {
         mutex.withLock {
+            java.nio.file.Files
+                .deleteIfExists(file.toPath())
             docs.clear()
-            if (file.exists()) {
-                file.delete()
-            }
         }
         return mapOf("status" to "success", "message" to "data dropped")
     }

@@ -76,10 +76,11 @@ fun Application.module() {
     val streamingChatModel by inject<StreamingChatModel>()
 
     val resetStorage = System.getenv("LIGHTRAG_RESET_STORAGE")?.equals("true", ignoreCase = true) == true
-    runBlocking { storageManager.initialize() }
+    runBlocking { storageManager.initialize(resetStorage) }
     if (resetStorage) {
         logger.warn { "LIGHTRAG_RESET_STORAGE=true detected. Dropping all configured stores." }
-        runBlocking { storageManager.drop() }
+        val failures = runBlocking { storageManager.drop() }.filterValues { it["status"] != "success" }
+        check(failures.isEmpty()) { "Storage reset failed: $failures" }
     }
 
     runBlocking { rag.rebuildDerivedStorageIfEmpty() }

@@ -825,11 +825,11 @@ Given a user query, your task is to extract two distinct types of keywords:
 2. **Exact JSON Shape**: The JSON object must contain exactly these two keys:
    - `"high_level_keywords"`: an array of strings
    - `"low_level_keywords"`: an array of strings
-3. **JSON Boundary**: The first character of your response must be `{{` and the last character must be `}}`.
+3. **JSON Boundary**: The first character of your response must be `{` and the last character must be `}`.
 4. **Source of Truth**: All keywords must be explicitly derived only from the `User Query` in the `---Real Data---` section. Do not infer unsupported facts. Do not invent entities, products, organizations, dates, or technical terms that are not grounded in the query.
 5. **Concise & Meaningful**: Keywords should be concise words or meaningful phrases. Prioritize multi-word phrases when they represent a single concept instead of splitting meaningful phrases into isolated words.
 6. **Handle Edge Cases**: For queries that are too simple, vague, or nonsensical (e.g., "hello", "ok", "asdfghjkl"), return:
-   `{{"high_level_keywords": [], "low_level_keywords": []}}`
+   `{"high_level_keywords": [], "low_level_keywords": []}`
 7. **No Duplicates**: Do not repeat the same keyword within a list. Keep the lists short and high-signal.
 8. **Language**: All extracted keywords MUST be in {language}. Proper nouns (e.g., personal names, place names, organization names) should be kept in their original language.
 9. **Output Format Template Safety**: The `---Output Format Template---` section contains an output JSON template only. It is never source text. Do not extract, infer, or copy keywords from the template. Angle-bracket tokens such as `<high_level_keyword>` are placeholders; replace them only with keywords derived from the current `User Query` and never output the placeholders literally.
@@ -848,9 +848,12 @@ Output:"""
     /**
      * Examples for keywords extraction.
      */
-    val KEYWORDS_EXTRACTION_EXAMPLES = listOf("""{
+    val KEYWORDS_EXTRACTION_EXAMPLES =
+        listOf(
+            """{
   "high_level_keywords": ["<high_level_keyword>"],
   "low_level_keywords": ["<low_level_keyword>"]
 }
-""")
+""",
+        )
 }

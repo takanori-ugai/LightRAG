@@ -61,6 +61,20 @@ class NaiveQueryTest {
         )
     }
 
+    @Test
+    fun `returns the no-context answer when the configured ceiling excludes every chunk`() =
+        runBlocking {
+            val model = mockk<ChatModel>()
+            val params =
+                defaultParams(
+                    chatModel = model,
+                    chunks = listOf(mapOf("id" to "one", "content" to "x".repeat(1000))),
+                    globalConfig = mapOf("max_total_tokens" to 400),
+                ).copy(systemPrompt = "{content_data}")
+            assertEquals(lightrag.utils.Prompts.FAIL_RESPONSE, naiveQuery(params)?.content)
+            io.mockk.verify(exactly = 0) { model.chat(any<List<ChatMessage>>()) }
+        }
+
     /** Ensures blank queries return the fail response prompt. */
     @Test
     fun `returns fail response when query is blank`() =
@@ -117,22 +131,24 @@ class NaiveQueryTest {
         }
     }
 
-    /** Ensures cached responses are returned when LLM cache is enabled and populated. */
+    private fun mapBackedCache(): BaseKVStorage {
+        val rows = mutableMapOf<String, Map<String, Any>>()
+        return mockk<BaseKVStorage>().also { cache ->
+            coEvery { cache.getById(any()) } answers { rows[firstArg<String>()] }
+            coEvery { cache.upsert(any()) } answers { rows.putAll(firstArg()) }
+        }
+    }
+
     @Test
-    fun `returns cached result if present`() =
+    fun `returns cached result after writing the answer`() =
         runBlocking {
-            val mockKv = mockk<BaseKVStorage>()
-            val params = defaultParams(globalConfig = mapOf("enable_llm_cache" to true), hashingKv = mockKv)
+            val cache = mapBackedCache()
+            val model = mockk<ChatModel>()
+            every { model.chat(any<List<ChatMessage>>()) } returns ChatResponse.builder().aiMessage(AiMessage("Stored answer")).build()
+            val params = defaultParams(globalConfig = mapOf("enable_llm_cache" to true), hashingKv = cache, chatModel = model)
 
-            coEvery { mockKv.getById(any()) } returns
-                mapOf(
-                    "content" to "Cached response",
-                    "create_time" to 123456789L,
-                )
-
-            val result = naiveQuery(params)
-            assertNotNull(result)
-            assertEquals("Cached response", result.content)
+            repeat(2) { assertEquals("Stored answer", naiveQuery(params)?.content) }
+            io.mockk.verify(exactly = 1) { model.chat(any<List<ChatMessage>>()) }
         }
 
     @Test
@@ -149,47 +165,58 @@ class NaiveQueryTest {
         }
 
     @Test
-    fun `cached answer retains fresh rerank scores in its query data`() = runBlocking {
-        val cache = mockk<BaseKVStorage>()
-        coEvery { cache.getById(any()) } returns mapOf("content" to "Cached answer")
-        val params = defaultParams(
-            chunks = listOf(mapOf("id" to "one", "content" to "First"), mapOf("id" to "two", "content" to "Second")),
-            hashingKv = cache,
-            globalConfig = mapOf(
-                "enable_llm_cache" to true,
-                "rerank_model_func" to ChunkReranker { _, _ -> listOf(RerankScore(1, 0.9), RerankScore(0, 0.7)) },
-            ),
-        )
-        val result = assertNotNull(naiveQuery(params))
-        assertEquals("Cached answer", result.content)
-        val data = result.rawData?.get("data") as Map<*, *>
-        val chunks = (data["chunks"] as List<*>).map { it as Map<*, *> }
-        assertEquals(listOf("two", "one"), chunks.map { it["chunk_id"] })
-        assertEquals(listOf(0.9, 0.7), chunks.map { it["rerank_score"] })
-    }
+    fun `cached answer retains fresh rerank scores in its query data`() =
+        runBlocking {
+            val cache = mapBackedCache()
+            val model = mockk<ChatModel>()
+            every { model.chat(any<List<ChatMessage>>()) } returns ChatResponse.builder().aiMessage(AiMessage("Cached answer")).build()
+            val params =
+                defaultParams(
+                    chunks = listOf(mapOf("id" to "one", "content" to "First"), mapOf("id" to "two", "content" to "Second")),
+                    hashingKv = cache,
+                    chatModel = model,
+                    globalConfig =
+                        mapOf(
+                            "enable_llm_cache" to true,
+                            "rerank_model_func" to ChunkReranker { _, _ -> listOf(RerankScore(1, 0.9), RerankScore(0, 0.7)) },
+                        ),
+                )
+            assertEquals("Cached answer", naiveQuery(params)?.content)
+            val result = assertNotNull(naiveQuery(params))
+            assertEquals("Cached answer", result.content)
+            io.mockk.verify(exactly = 1) { model.chat(any<List<ChatMessage>>()) }
+            val data = result.rawData?.get("data") as Map<*, *>
+            val chunks = (data["chunks"] as List<*>).map { it as Map<*, *> }
+            assertEquals(listOf("two", "one"), chunks.map { it["chunk_id"] })
+            assertEquals(listOf(0.9, 0.7), chunks.map { it["rerank_score"] })
+        }
 
     @Test
-    fun `context and prompt previews use the same records and never include a partial chunk`() = runBlocking {
-        val params = defaultParams(
-            onlyNeedContext = true,
-            chunks = listOf(
-                mapOf("id" to "first", "content" to "Complete citation", "file_path" to "one.txt"),
-                mapOf("id" to "second", "content" to "Oversized fragment " + "x".repeat(600), "file_path" to "two.txt"),
-            ),
-            globalConfig = mapOf("user_prompt_prefix" to "Prefix {content_data}"),
-        )
-        val limited = params.copy(
-            systemPrompt = "{user_prompt}\n{content_data}",
-            queryParam = params.queryParam.copy(maxTotalTokens = 700),
-        )
-        val context = assertNotNull(naiveQuery(limited))
-        val prompt = assertNotNull(naiveQuery(limited.copy(queryParam = limited.queryParam.copy(onlyNeedPrompt = true))))
-        assertEquals(context.rawData, prompt.rawData)
-        assertEquals(listOf("one.txt"), context.referenceList.map { it["file_path"] })
-        assertTrue(context.content.orEmpty().contains("Complete citation"))
-        assertTrue("Oversized fragment" !in context.content.orEmpty())
-        assertTrue(prompt.content.orEmpty().contains("Prefix {content_data}"))
-    }
+    fun `context and prompt previews use the same records and never include a partial chunk`() =
+        runBlocking {
+            val params =
+                defaultParams(
+                    onlyNeedContext = true,
+                    chunks =
+                        listOf(
+                            mapOf("id" to "first", "content" to "Complete citation", "file_path" to "one.txt"),
+                            mapOf("id" to "second", "content" to "Oversized fragment " + "x".repeat(600), "file_path" to "two.txt"),
+                        ),
+                    globalConfig = mapOf("user_prompt_prefix" to "Prefix {content_data}"),
+                )
+            val limited =
+                params.copy(
+                    systemPrompt = "{user_prompt}\n{content_data}",
+                    queryParam = params.queryParam.copy(maxTotalTokens = 700),
+                )
+            val context = assertNotNull(naiveQuery(limited))
+            val prompt = assertNotNull(naiveQuery(limited.copy(queryParam = limited.queryParam.copy(onlyNeedPrompt = true))))
+            assertEquals(context.rawData, prompt.rawData)
+            assertEquals(listOf("one.txt"), context.referenceList.map { it["file_path"] })
+            assertTrue(context.content.orEmpty().contains("Complete citation"))
+            assertTrue("Oversized fragment" !in context.content.orEmpty())
+            assertTrue(prompt.content.orEmpty().contains("Prefix {content_data}"))
+        }
 
     /** Confirms the LLM is invoked and its response is surfaced when no cache exists. */
     @Test

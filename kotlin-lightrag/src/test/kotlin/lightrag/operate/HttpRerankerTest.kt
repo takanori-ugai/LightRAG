@@ -19,48 +19,66 @@ import kotlin.test.assertTrue
 
 class HttpRerankerTest {
     @Test
-    fun `Aliyun uses nested payload and skips individual invalid provider rows`() = runBlocking {
-        endpoint(
-            """
-            {"output":{"results":[{"index":1,"relevance_score":"0.9"},{"index":true,"relevance_score":1},
-            {"index":0,"relevance_score":"NaN"},false,{"index":22,"relevance_score":1},{"index":0,"relevance_score":0.6}]}}
-            """.trimIndent(),
-        ) { url, requests ->
-            val reranker = HttpChunkReranker(url, "test-model", binding = RerankBinding.ALIYUN)
-            assertEquals(listOf(RerankScore(1, 0.9), RerankScore(0, 0.6)), reranker.rerank("query", listOf("a", "b"), 2))
-            val request = requests.remove()
-            assertEquals("query", request.getValue("input").jsonObject.getValue("query").jsonPrimitive.content)
-            val parameters = request.getValue("parameters").jsonObject
-            assertEquals("2", parameters.getValue("top_n").jsonPrimitive.content)
-            assertEquals("false", parameters.getValue("return_documents").jsonPrimitive.content)
+    fun `Aliyun uses nested payload and skips individual invalid provider rows`() =
+        runBlocking {
+            endpoint(
+                """
+                {"output":{"results":[{"index":1,"relevance_score":"0.9"},{"index":true,"relevance_score":1},
+                {"index":0,"relevance_score":"NaN"},false,{"index":22,"relevance_score":1},{"index":0,"relevance_score":0.6}]}}
+                """.trimIndent(),
+            ) { url, requests ->
+                val reranker = HttpChunkReranker(url, "test-model", binding = RerankBinding.ALIYUN)
+                assertEquals(listOf(RerankScore(1, 0.9), RerankScore(0, 0.6)), reranker.rerank("query", listOf("a", "b"), 2))
+                val request = requests.remove()
+                assertEquals(
+                    "query",
+                    request
+                        .getValue("input")
+                        .jsonObject
+                        .getValue("query")
+                        .jsonPrimitive.content,
+                )
+                val parameters = request.getValue("parameters").jsonObject
+                assertEquals("2", parameters.getValue("top_n").jsonPrimitive.content)
+                assertEquals("false", parameters.getValue("return_documents").jsonPrimitive.content)
+            }
         }
-    }
 
     @Test
-    fun `window scores aggregate by original candidate before applying top n`() = runBlocking {
-        endpoint(
-            """{"results":[{"index":0,"relevance_score":0.1},{"index":1,"relevance_score":0.9},
+    fun `window scores aggregate by original candidate before applying top n`() =
+        runBlocking {
+            endpoint(
+                """{"results":[{"index":0,"relevance_score":0.1},{"index":1,"relevance_score":0.9},
                 {"index":2,"relevance_score":0.8},{"index":3,"relevance_score":0.5}]}""",
-        ) { url, requests ->
-            val reranker = HttpChunkReranker(url, "test-model", maxTokensPerDocument = 1)
-            assertEquals(listOf(RerankScore(0, 0.9), RerankScore(1, 0.5)), reranker.rerank("query", listOf("alpha beta gamma", "delta"), 2))
-            val request = requests.remove()
-            assertNull(request["top_n"])
-            assertEquals(4, request.getValue("documents").jsonArray.size)
+            ) { url, requests ->
+                val reranker = HttpChunkReranker(url, "test-model", maxTokensPerDocument = 1)
+                assertEquals(
+                    listOf(RerankScore(0, 0.9), RerankScore(1, 0.5)),
+                    reranker.rerank("query", listOf("alpha beta gamma", "delta"), 2),
+                )
+                val request = requests.remove()
+                assertNull(request["top_n"])
+                assertEquals(4, request.getValue("documents").jsonArray.size)
+            }
         }
-    }
 
     @Test
-    fun `Jina sends flat payload with top n and omits document text from response`() = runBlocking {
-        endpoint("""{"results":[{"index":1,"relevance_score":0.9}]}""") { url, requests ->
-            val reranker = configuredReranker(mapOf("RERANK_BINDING" to "jina", "RERANK_BINDING_HOST" to url.toString()))
-            assertEquals(listOf(RerankScore(1, 0.9)), reranker?.rerank("query", listOf("a", "b"), 1))
-            val request = requests.remove()
-            assertEquals("1", request.getValue("top_n").jsonPrimitive.content)
-            assertEquals("false", request.getValue("return_documents").jsonPrimitive.content)
-            assertTrue(request.getValue("model").jsonPrimitive.content.startsWith("jina-"))
+    fun `Jina sends flat payload with top n and omits document text from response`() =
+        runBlocking {
+            endpoint("""{"results":[{"index":1,"relevance_score":0.9}]}""") { url, requests ->
+                val reranker = configuredReranker(mapOf("RERANK_BINDING" to "jina", "RERANK_BINDING_HOST" to url.toString()))
+                assertEquals(listOf(RerankScore(1, 0.9)), reranker?.rerank("query", listOf("a", "b"), 1))
+                val request = requests.remove()
+                assertEquals("1", request.getValue("top_n").jsonPrimitive.content)
+                assertEquals("false", request.getValue("return_documents").jsonPrimitive.content)
+                assertTrue(
+                    request
+                        .getValue("model")
+                        .jsonPrimitive.content
+                        .startsWith("jina-"),
+                )
+            }
         }
-    }
 
     @Test
     fun `explicit null disables host and invalid Cohere token limits fail at configuration time`() {
@@ -71,13 +89,14 @@ class HttpRerankerTest {
     }
 
     @Test
-    fun `retries a transient HTTP failure before falling back`() = runBlocking {
-        endpoint("""{"results":[{"index":0,"relevance_score":0.9}]}""", statuses = listOf(503, 200)) { url, requests ->
-            val reranker = HttpChunkReranker(url, "test-model")
-            assertEquals(listOf(RerankScore(0, 0.9)), reranker.rerank("query", listOf("a"), 1))
-            assertEquals(2, requests.size)
+    fun `retries a transient HTTP failure before falling back`() =
+        runBlocking {
+            endpoint("""{"results":[{"index":0,"relevance_score":0.9}]}""", statuses = listOf(503, 200)) { url, requests ->
+                val reranker = HttpChunkReranker(url, "test-model")
+                assertEquals(listOf(RerankScore(0, 0.9)), reranker.rerank("query", listOf("a"), 1))
+                assertEquals(2, requests.size)
+            }
         }
-    }
 
     private suspend fun endpoint(
         body: String,

@@ -122,28 +122,32 @@ fun Application.configureQueryRoutes(rag: LightRAG) {
         route("/query") {
             post {
                 val request = call.receive<QueryRequest>()
-                val question = try {
-                    request.validatedQuery()
-                } catch (e: InvalidQueryInput) {
-                    call.respond(HttpStatusCode.UnprocessableEntity, mapOf("detail" to e.message.orEmpty()))
-                    return@post
-                }
+                val question =
+                    try {
+                        request.validatedQuery()
+                    } catch (e: InvalidQueryInput) {
+                        call.respond(HttpStatusCode.UnprocessableEntity, mapOf("detail" to e.message.orEmpty()))
+                        return@post
+                    }
 
                 val result = rag.query(question, request.toQueryParam(stream = false))
-                call.respond(QueryResponse(
-                    result?.content ?: "No result generated.",
-                    if (request.includeReferences) result?.referenceList.orEmpty() else null,
-                ))
+                call.respond(
+                    QueryResponse(
+                        result?.content ?: "No result generated.",
+                        if (request.includeReferences) result?.referenceList.orEmpty() else null,
+                    ),
+                )
             }
 
             post("/stream") {
                 val request = call.receive<QueryRequest>()
-                val question = try {
-                    request.validatedQuery()
-                } catch (e: InvalidQueryInput) {
-                    call.respond(HttpStatusCode.UnprocessableEntity, mapOf("detail" to e.message.orEmpty()))
-                    return@post
-                }
+                val question =
+                    try {
+                        request.validatedQuery()
+                    } catch (e: InvalidQueryInput) {
+                        call.respond(HttpStatusCode.UnprocessableEntity, mapOf("detail" to e.message.orEmpty()))
+                        return@post
+                    }
                 val result = rag.query(question, request.toQueryParam(stream = true))
                 when {
                     result == null -> {
@@ -160,10 +164,12 @@ fun Application.configureQueryRoutes(rag: LightRAG) {
                     }
 
                     else -> {
-                        call.respond(QueryResponse(
-                            result.content ?: "No result generated.",
-                            if (request.includeReferences) result.referenceList else null,
-                        ))
+                        call.respond(
+                            QueryResponse(
+                                result.content ?: "No result generated.",
+                                if (request.includeReferences) result.referenceList else null,
+                            ),
+                        )
                     }
                 }
             }

@@ -8,7 +8,7 @@ LightRAG is a Retrieval-Augmented Generation (RAG) toolkit. This Kotlin module m
 - `NEO4J_USERNAME` (default `neo4j`)
 - `NEO4J_PASSWORD` (default `neo4j`)
 - `NEO4J_DATABASE` (optional, defaults to Neo4j’s default database)
-- `NEO4J_WORKSPACE` (optional, sets workspace label for graph/vector nodes)
+- `NEO4J_WORKSPACE` (optional, sets the legacy Neo4j graph label when WORKSPACE is empty)
 - `NEO4J_MAX_CONNECTION_POOL_SIZE`, `NEO4J_CONNECTION_TIMEOUT`, `NEO4J_MAX_CONNECTION_LIFETIME` (optional tuning)
 - `MONGO_URI` (default `mongodb://0.0.0.0:27017/?directConnection=true`), `MONGO_DATABASE` (default `LightRAG`), `MONGO_KG_COLLECTION` (default `MDB_KG`)
 
@@ -28,7 +28,7 @@ LightRAG is a Retrieval-Augmented Generation (RAG) toolkit. This Kotlin module m
 
 ## Server configuration and document lifecycle
 
-The server accepts `WORKING_DIR` and `WORKSPACE` for file location and workspace isolation. With an empty workspace it uses the existing storage directory. Select the four storage families independently.
+The server accepts `WORKING_DIR` and `WORKSPACE` for file location and workspace isolation. With an empty workspace it uses the existing storage directory and legacy Neo4j storage identities. An explicit workspace takes precedence over `NEO4J_WORKSPACE`. Workspace names must start with a letter and may contain letters, digits, and interior underscores. Select the four storage families independently.
 
 | Variable | Kotlin implementations |
 | --- | --- |
@@ -40,6 +40,8 @@ The server accepts `WORKING_DIR` and `WORKSPACE` for file location and workspace
 Set `ENABLE_LLM_CACHE=true` to store query answers with the configured KV backend. The file-backed stores assume a single Kotlin process owns each workspace.
 
 `POST /documents/upload` accepts one multipart `file` up to 20 MiB. The Kotlin parsers read UTF-8 text, PDF text layers, and DOCX paragraphs. Use `?engine=legacy|native|mineru|docling` or a simple filename hint such as `report[docling].pdf`. Set `LIGHTRAG_PARSER_PYTHON` to the executable from a Python LightRAG installation to enable PPTX/XLSX, MinerU, Docling, and the Python native DOCX parser. MinerU and Docling use the Python parser's endpoint settings. The Kotlin index ingests the text from their sidecar blocks.
+
+`POST /documents/reprocess_failed` takes `{"doc_ids":["…"]}` and grants one processing attempt to each selected failed document. Startup marks interrupted processing as failed so it can be retried. Retries reuse any saved extraction contributions, and re-uploading the same content leaves existing status records as they are.
 
 `DELETE /documents/delete_document` removes document chunks, embeddings, and document metadata. It rebuilds shared graph records from the remaining documents' saved extraction contributions. The ingestion manifest is committed before chunk and graph writes. A purge keeps the manifest through graph, vector, chunk, and status cleanup so that a retry can finish an interrupted operation. Legacy documents without a manifest, or documents whose graph records moved outside it, return HTTP 409. Retain the source documents and reindex in a fresh workspace to create manifests for legacy data.
 

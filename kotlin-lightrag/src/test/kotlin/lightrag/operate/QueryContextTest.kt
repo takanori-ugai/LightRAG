@@ -20,6 +20,22 @@ class QueryContextTest {
     private val tokenizer: (String) -> List<Int> = { it.codePoints().toArray().toList() }
 
     @Test
+    fun `history uses the same budget as the query and system prompt`() {
+        val result =
+            fitQueryContext(
+                emptyList(),
+                "query",
+                20,
+                tokenizer,
+                { _, _ -> "" },
+                { "system" },
+                history = listOf(mapOf("role" to "user", "content" to "an earlier question")),
+            )
+        assertNull(result)
+        assertEquals("x}} {unknown}", renderQueryTemplate("{known}}} {unknown}", mapOf("known" to "x")))
+    }
+
+    @Test
     fun `loads a verbatim prefix file and rejects paths outside the prefix folder`() {
         val root = temp.newFolder()
         root.resolve("user_prompt").mkdir()
@@ -32,14 +48,23 @@ class QueryContextTest {
 
     @Test
     fun `fits whole rows and recomputes references when long paths overflow the prompt`() {
-        val chunks = listOf(
-            mapOf("chunk_id" to "one", "content" to "first", "file_path" to "first.txt"),
-            mapOf("chunk_id" to "two", "content" to "second", "file_path" to "x".repeat(420)),
-            mapOf("chunk_id" to "three", "content" to "third", "file_path" to "x".repeat(420)),
-        )
-        val result = assertNotNull(fitQueryContext(
-            chunks, "query", 450, tokenizer, { rows, refs -> "$rows\n$refs" }, { "Instructions\n$it" },
-        ))
+        val chunks =
+            listOf(
+                mapOf("chunk_id" to "one", "content" to "first", "file_path" to "first.txt"),
+                mapOf("chunk_id" to "two", "content" to "second", "file_path" to "x".repeat(420)),
+                mapOf("chunk_id" to "three", "content" to "third", "file_path" to "x".repeat(420)),
+            )
+        val result =
+            assertNotNull(
+                fitQueryContext(
+                    chunks,
+                    "query",
+                    450,
+                    tokenizer,
+                    { rows, refs -> "$rows\n$refs" },
+                    { "Instructions\n$it" },
+                ),
+            )
         assertEquals(listOf("one"), result.chunks.map { it["chunk_id"] })
         assertEquals(listOf(mapOf("reference_id" to "1", "file_path" to "first.txt")), result.references)
         assertEquals("1", result.chunks.single()["reference_id"])
@@ -49,10 +74,14 @@ class QueryContextTest {
 
     @Test
     fun `document data and user instructions containing slots stay literal`() {
-        val content = renderQueryTemplate("{text_chunks_str}|{reference_list_str}", mapOf(
-            "text_chunks_str" to "{reference_list_str}",
-            "reference_list_str" to "[1] source.txt",
-        ))
+        val content =
+            renderQueryTemplate(
+                "{text_chunks_str}|{reference_list_str}",
+                mapOf(
+                    "text_chunks_str" to "{reference_list_str}",
+                    "reference_list_str" to "[1] source.txt",
+                ),
+            )
         val config = mapOf("user_prompt_prefix" to "Preface\n")
         val param = QueryParam(userPrompt = "{context_data}")
         assertEquals(
@@ -66,19 +95,33 @@ class QueryContextTest {
     }
 
     @Test
-    fun `loads parent headings and serializes them with the same citation and text`() = runBlocking {
-        val storage = mockk<BaseKVStorage>()
-        coEvery { storage.getById("one") } returns mapOf("heading" to mapOf(
-            "parent_headings" to listOf("Top\nsection", "Parent → subsection"), "heading" to "Child",
-        ))
-        val chunks = listOf(mapOf("chunk_id" to "one", "content" to "🧪 text", "file_path" to "source.txt"))
-        val annotated = attachContextHeadings(chunks, emptyMap(), storage, tokenizer)
-        val rendered = assertNotNull(fitQueryContext(
-            annotated, "query", 600, tokenizer, { rows, refs -> "$rows\n$refs" }, { it },
-        ))
-        assertEquals("Top section → Parent subsection", rendered.chunks.single()["content_headings"])
-        assertTrue(rendered.context.contains("\"content_headings\":\"Top section → Parent subsection\""))
-        assertTrue(rendered.context.contains("[1] source.txt"))
-        assertEquals(chunks, attachContextHeadings(annotated, mapOf("enable_content_headings" to false), storage, tokenizer))
-    }
+    fun `loads parent headings and serializes them with the same citation and text`() =
+        runBlocking {
+            val storage = mockk<BaseKVStorage>()
+            coEvery { storage.getById("one") } returns
+                mapOf(
+                    "heading" to
+                        mapOf(
+                            "parent_headings" to listOf("Top\nsection", "Parent → subsection"),
+                            "heading" to "Child",
+                        ),
+                )
+            val chunks = listOf(mapOf("chunk_id" to "one", "content" to "🧪 text", "file_path" to "source.txt"))
+            val annotated = attachContextHeadings(chunks, emptyMap(), storage, tokenizer)
+            val rendered =
+                assertNotNull(
+                    fitQueryContext(
+                        annotated,
+                        "query",
+                        600,
+                        tokenizer,
+                        { rows, refs -> "$rows\n$refs" },
+                        { it },
+                    ),
+                )
+            assertEquals("Top section → Parent subsection", rendered.chunks.single()["content_headings"])
+            assertTrue(rendered.context.contains("\"content_headings\":\"Top section → Parent subsection\""))
+            assertTrue(rendered.context.contains("[1] source.txt"))
+            assertEquals(chunks, attachContextHeadings(annotated, mapOf("enable_content_headings" to false), storage, tokenizer))
+        }
 }

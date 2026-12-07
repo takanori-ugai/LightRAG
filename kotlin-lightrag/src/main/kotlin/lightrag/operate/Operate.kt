@@ -17,11 +17,42 @@ import lightrag.core.types.BaseKVStorage
 import lightrag.core.types.BaseVectorStorage
 import lightrag.utils.Prompts
 import lightrag.utils.cleanModelJson
-import lightrag.utils.repairModelJson
 import lightrag.utils.computeMd5
+import lightrag.utils.repairModelJson
 import java.time.Instant
 
 private val logger = KotlinLogging.logger {}
+
+internal suspend fun deleteLegacyRelationIndex(
+    source: String,
+    target: String,
+    vectors: BaseVectorStorage,
+    relations: BaseKVStorage?,
+) {
+    val endpoints = listOf(source, target).sorted()
+    val oldKey = endpoints.joinToString("#")
+    if (oldKey == relationKey(source, target)) return
+
+    fun belongsToEdge(row: Map<String, Any>?): Boolean =
+        listOfNotNull(row?.get("src_id") as? String, row?.get("tgt_id") as? String).sorted() == endpoints
+
+    val oldId = computeMd5(oldKey)
+    if (belongsToEdge(vectors.getById(oldId))) vectors.delete(listOf(oldId))
+    if (relations != null && belongsToEdge(relations.getById(oldKey))) relations.delete(listOf(oldKey))
+}
+
+internal fun relationKey(
+    source: String,
+    target: String,
+): String {
+    val endpoints = listOf(source, target).sorted()
+    if (endpoints.none { '#' in it }) return endpoints.joinToString("#")
+    val encoded =
+        java.util.Base64
+            .getUrlEncoder()
+            .withoutPadding()
+    return endpoints.joinToString(".") { encoded.encodeToString(it.toByteArray(Charsets.UTF_8)) }
+}
 
 /**
  * The result of a chunking operation.
@@ -190,42 +221,79 @@ suspend fun extractEntities(
     val model = requireNotNull(globalConfig["llm_model_func"] as? ChatModel) { "No ChatModel provided for entity extraction" }
     val nodes = mutableMapOf<String, MutableList<EntityExtractionResult>>()
     val edges = mutableMapOf<String, MutableList<RelationExtractionResult>>()
-    val entityTypes = (globalConfig["entity_types"] as? List<*>)?.joinToString(", ")
-        ?: "Person, Organization, Location, Event, Concept"
+    val entityTypes =
+        (globalConfig["entity_types"] as? List<*>)?.joinToString(", ")
+            ?: "Person, Organization, Location, Event, Concept"
     val language = globalConfig["language"] as? String ?: "English"
     val gleaning = (globalConfig["entity_extract_max_gleaning"] as? Number)?.toInt() ?: 1
     val tokenLimit = (globalConfig["max_extract_input_tokens"] as? Number)?.toInt() ?: 20480
-    val systemPrompt = Prompts.ENTITY_EXTRACTION_SYSTEM_PROMPT
-        .replace("{{entity_types}}", entityTypes).replace("{{language}}", language)
+    val systemPrompt =
+        Prompts.ENTITY_EXTRACTION_SYSTEM_PROMPT
+            .replace("{{entity_types}}", entityTypes)
+            .replace("{{language}}", language)
 
     for ((chunkKey, chunkData) in chunks) {
         val content = chunkData["content"] as? String ?: continue
         val filePath = chunkData["file_path"] as? String ?: "unknown_source"
         val timestamp = Instant.now().epochSecond
-        val userPrompt = Prompts.ENTITY_EXTRACTION_USER_PROMPT.replace("{{entity_types}}", entityTypes)
-            .replace("{{input_text}}", content)
+        val userPrompt =
+            Prompts.ENTITY_EXTRACTION_USER_PROMPT
+                .replace("{{entity_types}}", entityTypes)
+                .replace("{{input_text}}", content)
         val initialMessages = listOf(SystemMessage(systemPrompt), UserMessage(userPrompt))
-        val initialRequest = ChatRequest.builder().messages(initialMessages).responseFormat(ResponseFormat.JSON).build()
-        val initial = decodeExtraction(model.chat(initialRequest).aiMessage()?.text().orEmpty())
-            ?: throw IllegalStateException("Invalid extraction JSON for chunk $chunkKey")
+        val initialRequest =
+            ChatRequest
+                .builder()
+                .messages(initialMessages)
+                .responseFormat(ResponseFormat.JSON)
+                .build()
+        val initial =
+            decodeExtraction(
+                model
+                    .chat(initialRequest)
+                    .aiMessage()
+                    ?.text()
+                    .orEmpty(),
+            )
+                ?: throw IllegalStateException("Invalid extraction JSON for chunk $chunkKey")
         val (initialNodes, initialEdges) = processExtractionResult(initial, chunkKey, filePath, timestamp, includeEndpoints = false)
         val chunkNodes = initialNodes.toMutableMap()
         val chunkEdges = initialEdges.toMutableMap()
         if (gleaning > 0) {
             val prior = Json.encodeToString(initial)
-            val followUp = "Extract only missing or corrected entities and relationships from the original text. " +
-                "Return the same JSON object with entities and relations arrays, or empty arrays if there are no corrections."
-            val inputTokens = tokenizer?.let { count ->
-                listOf(systemPrompt, userPrompt, prior, followUp).sumOf { count(it).size }
-            }
+            val followUp =
+                "Extract only missing or corrected entities and relationships from the original text. " +
+                    "Return the same JSON object with entities and relations arrays, or empty arrays if there are no corrections."
+            val inputTokens =
+                tokenizer?.let { count ->
+                    listOf(systemPrompt, userPrompt, prior, followUp).sumOf { count(it).size }
+                }
             if (tokenLimit <= 0 || inputTokens == null || inputTokens <= tokenLimit) {
                 val messages = initialMessages + listOf(AiMessage(prior), UserMessage(followUp))
-                val request = ChatRequest.builder().messages(messages).responseFormat(ResponseFormat.JSON).build()
-                val response = model.chat(request).aiMessage()?.text().orEmpty()
-                val gleaned = decodeExtraction(response) ?: run {
-                    logger.warn { "Invalid follow-up extraction JSON for chunk $chunkKey; retaining the initial extraction" }
-                    ExtractionResult()
-                }
+                val request =
+                    ChatRequest
+                        .builder()
+                        .messages(messages)
+                        .responseFormat(ResponseFormat.JSON)
+                        .build()
+                val response =
+                    try {
+                        model
+                            .chat(request)
+                            .aiMessage()
+                            ?.text()
+                            .orEmpty()
+                    } catch (e: kotlinx.coroutines.CancellationException) {
+                        throw e
+                    } catch (e: Exception) {
+                        logger.warn(e) { "Follow-up extraction failed for chunk $chunkKey; retaining the initial extraction" }
+                        ""
+                    }
+                val gleaned =
+                    decodeExtraction(response) ?: run {
+                        logger.warn { "Invalid follow-up extraction JSON for chunk $chunkKey; retaining the initial extraction" }
+                        ExtractionResult()
+                    }
                 val (extraNodes, extraEdges) = processExtractionResult(gleaned, chunkKey, filePath, timestamp, includeEndpoints = false)
                 preferDetailed(chunkNodes, extraNodes) { it.description }
                 preferDetailed(chunkEdges, extraEdges) { it.description }
@@ -269,11 +337,18 @@ fun processExtractionResult(
         val target = normalizeExtractedText(relation.target, identifier = true)
         val description = normalizeExtractedText(relation.description)
         if (source.isEmpty() || target.isEmpty() || source == target || description.isEmpty()) continue
-        val key = listOf(source, target).sorted().joinToString("#")
-        val item = RelationExtractionResult(
-            source, target, description, normalizeExtractedText(relation.keywords, identifier = true),
-            1.0, chunkKey, filePath, timestamp,
-        )
+        val key = relationKey(source, target)
+        val item =
+            RelationExtractionResult(
+                source,
+                target,
+                description,
+                normalizeExtractedText(relation.keywords, identifier = true),
+                1.0,
+                chunkKey,
+                filePath,
+                timestamp,
+            )
         edges[key] = edges[key].orEmpty() + item
     }
 
@@ -298,8 +373,11 @@ private fun decodeExtraction(response: String): ExtractionResult? {
     }
 }
 
-
-private fun <T> preferDetailed(base: MutableMap<String, List<T>>, additions: Map<String, List<T>>, description: (T) -> String) {
+private fun <T> preferDetailed(
+    base: MutableMap<String, List<T>>,
+    additions: Map<String, List<T>>,
+    description: (T) -> String,
+) {
     for ((key, candidates) in additions) {
         val oldLength = base[key]?.firstOrNull()?.let(description)?.length ?: -1
         if (description(candidates.first()).length > oldLength) base[key] = candidates
@@ -312,9 +390,19 @@ private fun addMissingEndpoints(
 ) {
     for (edge in edges.values.flatten()) {
         for (name in listOf(edge.srcId, edge.tgtId)) {
-            nodes.putIfAbsent(name, listOf(EntityExtractionResult(
-                name, "UNKNOWN", edge.description, edge.sourceId, edge.filePath, edge.timestamp,
-            )))
+            nodes.putIfAbsent(
+                name,
+                listOf(
+                    EntityExtractionResult(
+                        name,
+                        "UNKNOWN",
+                        edge.description,
+                        edge.sourceId,
+                        edge.filePath,
+                        edge.timestamp,
+                    ),
+                ),
+            )
         }
     }
 }
@@ -344,24 +432,32 @@ suspend fun mergeNodesAndEdges(
     // 1. Process Nodes
     for ((name, entityList) in nodes) {
         val existing = if (mergeExisting) knowledgeGraphInst.getNode(name).orEmpty() else emptyMap()
-        val newDescriptions = entityList.sortedWith(compareBy<EntityExtractionResult> { it.timestamp }.thenByDescending { it.description.length })
-            .map { it.description }
+        val newDescriptions =
+            entityList
+                .sortedWith(compareBy<EntityExtractionResult> { it.timestamp }.thenByDescending { it.description.length })
+                .map { it.description }
         val fragments = descriptionFragments(existing, newDescriptions)
         val description = mergedDescription(existing, "Entity", name, fragments, describe)
         val sourceIds = mergeGraphFields(existing["source_id"], entityList.map { it.sourceId })
         val filePath = mergeGraphFields(existing["file_path"], entityList.map { it.filePath })
-        val typeCounts = (entityList.map { it.entityType } + listOfNotNull(existing["entity_type"]))
-            .mapNotNull(::normalizeExtractedType).filter { it != "unknown" }.groupingBy { it }.eachCount()
+        val typeCounts =
+            (entityList.map { it.entityType } + listOfNotNull(existing["entity_type"]))
+                .mapNotNull(::normalizeExtractedType)
+                .filter { it != "unknown" }
+                .groupingBy { it }
+                .eachCount()
         val majorityType = typeCounts.maxByOrNull { it.value }?.key ?: "UNKNOWN"
 
-        val nodeData = existing + mapOf(
-            "entity_id" to name,
-            "entity_type" to majorityType,
-            "description" to description,
-            "source_id" to sourceIds,
-            "file_path" to filePath,
-            "created_at" to Instant.now().epochSecond.toString(),
-        ) + fragmentMetadata(description, fragments)
+        val nodeData =
+            existing +
+                mapOf(
+                    "entity_id" to name,
+                    "entity_type" to majorityType,
+                    "description" to description,
+                    "source_id" to sourceIds,
+                    "file_path" to filePath,
+                    "created_at" to Instant.now().epochSecond.toString(),
+                ) + fragmentMetadata(description, fragments)
 
         val entityContent = embeddingContent("$name\n$description")
         val vdbData =
@@ -386,13 +482,19 @@ suspend fun mergeNodesAndEdges(
         val first = edgeList.first()
         val (src, tgt) = listOf(first.srcId, first.tgtId).sorted()
         val existing = if (mergeExisting) knowledgeGraphInst.getEdge(src, tgt).orEmpty() else emptyMap()
-        val newDescriptions = edgeList.sortedWith(compareBy<RelationExtractionResult> { it.timestamp }.thenByDescending { it.description.length })
-            .map { it.description }
+        val newDescriptions =
+            edgeList
+                .sortedWith(compareBy<RelationExtractionResult> { it.timestamp }.thenByDescending { it.description.length })
+                .map { it.description }
         val fragments = descriptionFragments(existing, newDescriptions)
         val description = mergedDescription(existing, "Relation", "$src ↔ $tgt", fragments, describe)
-        val allKeywords = (listOfNotNull(existing["keywords"]) + edgeList.map { it.keywords })
-            .flatMap { it.split(",") }.map { it.trim() }.filter { it.isNotEmpty() }
-            .toSortedSet().joinToString(",")
+        val allKeywords =
+            (listOfNotNull(existing["keywords"]) + edgeList.map { it.keywords })
+                .flatMap { it.split(",") }
+                .map { it.trim() }
+                .filter { it.isNotEmpty() }
+                .toSortedSet()
+                .joinToString(",")
         val sourceIds = mergeGraphFields(existing["source_id"], edgeList.map { it.sourceId })
         val oldSources = existing["source_id"].orEmpty().split(Constants.GRAPH_FIELD_SEP).toSet()
         val evidenceCount = sourceIds.split(Constants.GRAPH_FIELD_SEP).count(::isEvidence)
@@ -401,16 +503,18 @@ suspend fun mergeNodesAndEdges(
         val weight = maxOf(oldWeight + addedWeight, evidenceCount.toDouble())
         val filePath = mergeGraphFields(existing["file_path"], edgeList.map { it.filePath })
 
-        val edgeData = existing + mapOf(
-            "weight" to weight.toString(),
-            "description" to description,
-            "keywords" to allKeywords,
-            "source_id" to sourceIds,
-            "src_id" to src,
-            "tgt_id" to tgt,
-            "file_path" to filePath,
-            "created_at" to Instant.now().epochSecond.toString(),
-        ) + fragmentMetadata(description, fragments)
+        val edgeData =
+            existing +
+                mapOf(
+                    "weight" to weight.toString(),
+                    "description" to description,
+                    "keywords" to allKeywords,
+                    "source_id" to sourceIds,
+                    "src_id" to src,
+                    "tgt_id" to tgt,
+                    "file_path" to filePath,
+                    "created_at" to Instant.now().epochSecond.toString(),
+                ) + fragmentMetadata(description, fragments)
 
         val relContent = embeddingContent("$allKeywords\t$src\n$tgt\n$description")
         val vdbData =
@@ -429,18 +533,21 @@ suspend fun mergeNodesAndEdges(
         knowledgeGraphInst.upsertEdge(src, tgt, edgeData)
         fullRelations?.upsert(mapOf(key to edgeData))
         relationshipsVdb.upsert(vdbData)
+        deleteLegacyRelationIndex(src, tgt, relationshipsVdb, fullRelations)
     }
 }
 
-private fun mergeGraphFields(existing: String?, additions: List<String>): String =
+private fun mergeGraphFields(
+    existing: String?,
+    additions: List<String>,
+): String =
     (listOfNotNull(existing) + additions)
         .flatMap { it.split(Constants.GRAPH_FIELD_SEP) }
         .filter { it.isNotBlank() }
         .distinct()
         .joinToString(Constants.GRAPH_FIELD_SEP)
 
-private fun isEvidence(source: String): Boolean =
-    source.isNotBlank() && source != "manual_creation" && source != "UNKNOWN"
+private fun isEvidence(source: String): Boolean = source.isNotBlank() && source != "manual_creation" && source != "UNKNOWN"
 
 private const val DESCRIPTION_FRAGMENTS = "description_fragments"
 private const val DESCRIPTION_DIGEST = "description_digest"
@@ -455,8 +562,10 @@ private fun previousFragments(existing: Map<String, String>): List<String> {
     }
 }
 
-private fun descriptionFragments(existing: Map<String, String>, incoming: List<String>): List<String> =
-    (previousFragments(existing) + incoming).filter { it.isNotBlank() }.distinct()
+private fun descriptionFragments(
+    existing: Map<String, String>,
+    incoming: List<String>,
+): List<String> = (previousFragments(existing) + incoming).filter { it.isNotBlank() }.distinct()
 
 private suspend fun mergedDescription(
     existing: Map<String, String>,
@@ -471,5 +580,7 @@ private suspend fun mergedDescription(
         describe(type, name, fragments)
     }
 
-private fun fragmentMetadata(description: String, fragments: List<String>): Map<String, String> =
-    mapOf(DESCRIPTION_FRAGMENTS to Json.encodeToString(fragments), DESCRIPTION_DIGEST to computeMd5(description))
+private fun fragmentMetadata(
+    description: String,
+    fragments: List<String>,
+): Map<String, String> = mapOf(DESCRIPTION_FRAGMENTS to Json.encodeToString(fragments), DESCRIPTION_DIGEST to computeMd5(description))

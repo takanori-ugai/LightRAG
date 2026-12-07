@@ -162,7 +162,7 @@ fun Application.configureOllamaRoutes(
                     call.respondText(e.message.orEmpty(), status = HttpStatusCode.BadRequest)
                     return@post
                 }
-                val messages = buildAnswerMessages(request.system, request.prompt, emptyList())
+                val messages = buildAnswerMessages(request.system?.takeIf { it.isNotBlank() }, request.prompt, emptyList())
                 call.respondWithModel(chatModel, streamingChatModel, request.stream, messages)
             }
 
@@ -173,30 +173,37 @@ fun Application.configureOllamaRoutes(
                     call.respondText("The last message must be a non-blank user message", status = HttpStatusCode.BadRequest)
                     return@post
                 }
-                val history = request.messages.dropLast(1).map {
-                    mapOf("role" to it.role, "content" to it.content)
-                }
+                val history =
+                    request.messages.dropLast(1).map {
+                        mapOf("role" to it.role, "content" to it.content)
+                    }
                 val input = parseOllamaQuery(last.content)
                 val direct = input.mode == "bypass" || (!request.stream && "\n<chat_history>\nUSER:" in input.query)
-                val question = try {
-                    validateQueryRequestText(last.content, request.system, history)
-                    normalizedQueryInput(input.query, if (direct) "bypass" else input.mode)
-                } catch (e: InvalidQueryInput) {
-                    call.respondText(e.message.orEmpty(), status = HttpStatusCode.BadRequest)
-                    return@post
-                }
+                val question =
+                    try {
+                        validateQueryRequestText(last.content, request.system, history)
+                        normalizedQueryInput(input.query, if (direct) "bypass" else input.mode)
+                    } catch (e: InvalidQueryInput) {
+                        call.respondText(e.message.orEmpty(), status = HttpStatusCode.BadRequest)
+                        return@post
+                    }
                 if (direct) {
-                    val messages = buildAnswerMessages(request.system, input.query, history)
+                    val messages = buildAnswerMessages(request.system?.takeIf { it.isNotBlank() }, input.query, history)
                     call.respondWithModel(chatModel, streamingChatModel, request.stream, messages)
                 } else {
-                    val result = rag.query(question, QueryParam(
-                        mode = input.mode,
-                        stream = request.stream,
-                        onlyNeedContext = input.onlyNeedContext,
-                        conversationHistory = history,
-                        userPrompt = input.userPrompt,
-                        topK = 60,
-                    ))
+                    val result =
+                        rag.query(
+                            question,
+                            QueryParam(
+                                mode = input.mode,
+                                stream = request.stream,
+                                onlyNeedContext = input.onlyNeedContext,
+                                conversationHistory = history,
+                                userPrompt = input.userPrompt,
+                                topK = 60,
+                            ),
+                            systemPrompt = request.system?.takeIf { it.isNotBlank() },
+                        )
                     val tokens = result?.responseIterator
                     if (request.stream && tokens != null) {
                         call.respondTextWriter {
@@ -228,6 +235,15 @@ private suspend fun ApplicationCall.respondWithModel(
             }
         }
     } else {
-        respond(mapOf("response" to chatModel.chat(messages).aiMessage()?.text().orEmpty()))
+        respond(
+            mapOf(
+                "response" to
+                    chatModel
+                        .chat(messages)
+                        .aiMessage()
+                        ?.text()
+                        .orEmpty(),
+            ),
+        )
     }
 }

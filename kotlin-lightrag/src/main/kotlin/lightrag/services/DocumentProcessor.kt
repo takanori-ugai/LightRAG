@@ -1,6 +1,7 @@
 package lightrag.services
 
 import io.github.oshai.kotlinlogging.KotlinLogging
+import kotlinx.coroutines.CancellationException
 import lightrag.core.types.DocProcessingStatus
 import lightrag.core.types.DocStatus
 import lightrag.operate.ChunkingResult
@@ -9,6 +10,7 @@ import lightrag.operate.chunkingByTokenSize
 import lightrag.operate.extractEntities
 import lightrag.operate.mergeNodesAndEdges
 import lightrag.utils.computeMd5
+import java.io.IOException
 
 private val logger = KotlinLogging.logger {}
 
@@ -38,11 +40,28 @@ class DocumentProcessor(
         val chunkOverlapTokenSize =
             globalConfig["chunk_overlap_token_size"] as? Int ?: DEFAULT_CHUNK_OVERLAP_TOKEN_SIZE
 
+        var persistenceFailure: Exception? = null
         pendingDocs.forEach { (docId, status) ->
-            if (storageManager.fullDocs.getById(docId)?.manifest()?.graphPurged != true) {
-                processDocument(docId, status, chunkTokenSize, chunkOverlapTokenSize)
+            if (storageManager.fullDocs
+                    .getById(docId)
+                    ?.manifest()
+                    ?.graphPurged != true
+            ) {
+                try {
+                    processDocument(docId, status, chunkTokenSize, chunkOverlapTokenSize)
+                } catch (e: CancellationException) {
+                    throw e
+                } catch (e: Exception) {
+                    val first = persistenceFailure
+                    if (first == null) {
+                        persistenceFailure = e
+                    } else if (first !== e) {
+                        first.addSuppressed(e)
+                    }
+                }
             }
         }
+        persistenceFailure?.let { throw it }
     }
 
     private suspend fun processDocument(
@@ -51,24 +70,43 @@ class DocumentProcessor(
         chunkTokenSize: Int,
         chunkOverlapTokenSize: Int,
     ) {
+        var checkpoint = true
         try {
             storageManager.docStatusStorage.upsert(mapOf(docId to mapOf("status" to DocStatus.PROCESSING.value)))
+            storageManager.docStatusStorage.indexDoneCallback()
+            checkpoint = false
             val content = fetchContentOrFail(docId) ?: return
             val chunks = chunkDocument(content, chunkTokenSize, chunkOverlapTokenSize)
             val chunksData = buildChunksData(chunks, docId, status.filePath)
             val doc = checkNotNull(storageManager.fullDocs.getById(docId))
-            val manifest = DocumentManifest(chunksData.keys.toList())
+            // Reuse the write-ahead contribution records on retry. Re-extraction could
+            // omit an object from an earlier partial graph write.
+            val previous = doc.manifest()
+            val manifest = previous?.takeIf { it.chunks.isNotEmpty() } ?: DocumentManifest(chunksData.keys.toList())
+            check(manifest.chunks == chunksData.keys.toList()) { "Chunk configuration changed for $docId" }
             storageManager.writeManifest(docId, doc, manifest)
             persistChunks(chunksData, status)
+            checkpoint = true
             storageManager.textChunks.indexDoneCallback()
+            checkpoint = false
             mergeExtractedEntities(docId, doc, manifest, chunksData)
+            checkpoint = true
             storageManager.persist()
             storageManager.docStatusStorage.upsert(mapOf(docId to mapOf("status" to DocStatus.PROCESSED.value)))
             storageManager.docStatusStorage.indexDoneCallback()
-        } catch (e: IllegalStateException) {
-            handleProcessingError(docId, e)
-        } catch (e: IllegalArgumentException) {
-            handleProcessingError(docId, e)
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: Exception) {
+            try {
+                handleProcessingError(docId, e)
+            } catch (checkpoint: CancellationException) {
+                throw checkpoint
+            } catch (checkpoint: Exception) {
+                if (checkpoint !== e) e.addSuppressed(checkpoint)
+                throw e
+            }
+            // Snapshot I/O failures stay visible to the batch caller even with a durable FAILED state.
+            if (checkpoint || e is IOException) throw e
         }
     }
 
@@ -148,8 +186,14 @@ class DocumentProcessor(
         manifest: DocumentManifest,
         chunksData: Map<String, Map<String, Any>>,
     ) {
-        val (nodes, edges) = extractEntities(chunksData, globalConfig, tokenizer)
-        storageManager.writeManifest(docId, doc, manifest.copy(nodes = nodes, edges = edges))
+        val (nodes, edges) =
+            if (manifest.nodes.isNotEmpty() || manifest.edges.isNotEmpty()) {
+                manifest.nodes to manifest.edges
+            } else {
+                extractEntities(chunksData, globalConfig, tokenizer).also { (nodes, edges) ->
+                    storageManager.writeManifest(docId, doc, manifest.copy(nodes = nodes, edges = edges))
+                }
+            }
 
         val mergeText = GraphMergeText(globalConfig, tokenizer)
         mergeNodesAndEdges(

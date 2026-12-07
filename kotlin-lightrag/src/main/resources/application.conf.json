@@ -27,7 +27,7 @@ lightrag {
     }
     mongodb {
         uri = "mongodb://localhost:27017"
-        database = "lightrag"
+        database = "LightRAG"
     }
     storage {
         working_dir = "./rag_storage"

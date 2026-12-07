@@ -124,13 +124,10 @@ private class InMemoryVectorStorageDelegate(
     }
 
     override suspend fun drop(): Map<String, String> {
+        java.nio.file.Files
+            .deleteIfExists(file.toPath())
         vectors.clear()
         metadata.clear()
-        if (file.exists()) {
-            runCatching { file.delete() }.onFailure {
-                logger.warn(it) { "Failed to delete vector store file ${file.absolutePath}" }
-            }
-        }
         return mapOf("status" to "success", "message" to "data dropped and file removed at ${file.absolutePath}")
     }
 
@@ -205,11 +202,19 @@ private class InMemoryVectorStorageDelegate(
             val content = meta["content"] as? String
             val vector =
                 when {
-                    content != null -> embeddingFunc.embed(content).content().vector().toList().also {
-                        check(it.isNotEmpty()) { "Embedding was empty for '$id' in '$namespace'" }
+                    content != null -> {
+                        embeddingFunc.embed(content).content().vector().toList().also {
+                            check(it.isNotEmpty()) { "Embedding was empty for '$id' in '$namespace'" }
+                        }
                     }
-                    meta["vector"] != null -> (meta["vector"] as? List<*>)?.mapNotNull { (it as? Number)?.toFloat() } ?: emptyList()
-                    else -> emptyList()
+
+                    meta["vector"] != null -> {
+                        (meta["vector"] as? List<*>)?.mapNotNull { (it as? Number)?.toFloat() } ?: emptyList()
+                    }
+
+                    else -> {
+                        emptyList()
+                    }
                 }
 
             if (vector.isNotEmpty()) {

@@ -111,13 +111,10 @@ class InMemoryGraphStorage(
      * @return A map with the status of the operation.
      */
     override suspend fun drop(): Map<String, String> {
+        java.nio.file.Files
+            .deleteIfExists(file.toPath())
         nodes.clear()
         edges.clear()
-        if (file.exists()) {
-            runCatching { file.delete() }.onFailure {
-                logger.warn(it) { "Failed to delete graph file ${file.absolutePath}" }
-            }
-        }
         return mapOf("status" to "success", "message" to "data dropped")
     }
 
