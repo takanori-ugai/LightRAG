@@ -4,6 +4,7 @@ import java.io.File
 plugins {
     kotlin("jvm") version "2.4.21"
     application
+    jacoco
     id("com.gradleup.shadow") version "9.6.1"
     kotlin("plugin.serialization") version "2.4.21"
     id("org.jlleitschuh.gradle.ktlint") version "14.2.0"
@@ -100,6 +101,13 @@ tasks {
 
     test {
         exclude("**/MongoStorageIntegrationTest.class", "**/Neo4jStorageIntegrationTest.class")
+    }
+
+    jacocoTestReport {
+        dependsOn(test)
+        reports {
+            xml.required.set(true)
+        }
     }
 
     register<Test>("mongoIntegrationTest") {

@@ -35,5 +35,14 @@ jobs:
 
     - name: Build with Gradle Wrapper
       working-directory: kotlin-lightrag
-      run: ./gradlew build
+      run: ./gradlew build jacocoTestReport
+
+    - name: Upload Kotlin coverage to Codecov
+      uses: codecov/codecov-action@303a32d7a59b442fa8d48b6a1cc6825c09c847a5 # v7.1.1
+      with:
+        token: ${{ secrets.CODECOV_TOKEN }}
+        files: kotlin-lightrag/build/reports/jacoco/test/jacocoTestReport.xml
+        disable_search: true
+        flags: kotlin
+        fail_ci_if_error: true
 
