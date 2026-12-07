@@ -76,10 +76,10 @@ internal class QueryKeywords(
                 throw e
             } catch (e: IllegalStateException) {
                 logger.warn(e) { "Keyword extraction failed; continuing without keywords" }
-                return emptyList<String>() to emptyList()
+                return fallbackKeywords(query, param.mode)
             } catch (e: IllegalArgumentException) {
                 logger.warn(e) { "Keyword extraction failed; continuing without keywords" }
-                return emptyList<String>() to emptyList()
+                return fallbackKeywords(query, param.mode)
             }
         val text = cleanModelJson(response.aiMessage()?.text().orEmpty())
         val keywords =
@@ -95,10 +95,27 @@ internal class QueryKeywords(
                     put("high_level_keywords", buildJsonArray { keywords.first.forEach { add(it) } })
                     put("low_level_keywords", buildJsonArray { keywords.second.forEach { add(it) } })
                 }
-            enabledCache.upsert(mapOf(key to mapOf("content" to content.toString(), "cache_type" to "keywords", "mode" to param.mode)))
+            try {
+                enabledCache.upsert(mapOf(key to mapOf("content" to content.toString(), "cache_type" to "keywords", "mode" to param.mode)))
+            } catch (e: kotlinx.coroutines.CancellationException) {
+                throw e
+            } catch (e: Exception) {
+                logger.warn(e) { "Could not cache extracted keywords" }
+            }
         }
         return keywords
     }
+
+    private fun fallbackKeywords(
+        query: String,
+        mode: String,
+    ): Pair<List<String>, List<String>> =
+        when (mode) {
+            "global" -> listOf(query) to emptyList()
+            "hybrid" -> listOf(query) to listOf(query)
+            "mix" -> emptyList<String>() to emptyList()
+            else -> emptyList<String>() to listOf(query)
+        }
 
     private fun decodeKeywords(text: String): Pair<List<String>, List<String>>? {
         if (text.isEmpty()) return null

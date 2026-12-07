@@ -187,8 +187,10 @@ fun Application.configureOllamaRoutes(
                         call.respondText(e.message.orEmpty(), status = HttpStatusCode.BadRequest)
                         return@post
                     }
+                val system = request.system?.takeIf { it.isNotBlank() }
                 if (direct) {
-                    val messages = buildAnswerMessages(request.system?.takeIf { it.isNotBlank() }, input.query, history)
+                    val instructions = listOfNotNull(system, input.userPrompt).joinToString("\n\n").ifBlank { null }
+                    val messages = buildAnswerMessages(instructions, question, history)
                     call.respondWithModel(chatModel, streamingChatModel, request.stream, messages)
                 } else {
                     val result =
@@ -202,7 +204,22 @@ fun Application.configureOllamaRoutes(
                                 userPrompt = input.userPrompt,
                                 topK = 60,
                             ),
-                            systemPrompt = request.system?.takeIf { it.isNotBlank() },
+                            systemPrompt =
+                                system?.let {
+                                    val rendered =
+                                        lightrag.operate.renderQueryTemplate(
+                                            it,
+                                            mapOf("context_data" to "", "content_data" to ""),
+                                        )
+                                    val unescaped = lightrag.operate.renderQueryTemplate(it, emptyMap())
+                                    val defaultTemplate =
+                                        if (input.mode == "naive") {
+                                            lightrag.utils.Prompts.NAIVE_RAG_RESPONSE
+                                        } else {
+                                            lightrag.utils.Prompts.RAG_RESPONSE
+                                        }
+                                    if (rendered != unescaped) it else "$defaultTemplate\n\n$it"
+                                },
                         )
                     val tokens = result?.responseIterator
                     if (request.stream && tokens != null) {

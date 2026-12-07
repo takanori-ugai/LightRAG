@@ -1,5 +1,6 @@
 package lightrag.api.routers
 
+import io.github.oshai.kotlinlogging.KotlinLogging
 import io.ktor.http.HttpStatusCode
 import io.ktor.http.content.PartData
 import io.ktor.http.content.forEachPart
@@ -82,7 +83,7 @@ fun Application.configureDocumentRoutes(
             post("/upload") {
                 try {
                     var upload: Pair<String, ByteArray>? = null
-                    call.receiveMultipart(formFieldLimit = uploadLimit).forEachPart { part ->
+                    call.receiveMultipart(formFieldLimit = uploadLimit + 1).forEachPart { part ->
                         try {
                             if (part is PartData.FileItem) {
                                 require(upload == null) { "Upload exactly one file" }
@@ -104,10 +105,25 @@ fun Application.configureDocumentRoutes(
                     val content = parser.parse(name, bytes, call.request.queryParameters["engine"])
                     val trackId = rag.insert(content, name)
                     call.respond(InsertResponse("success", "File accepted", trackId))
-                } catch (_: UploadTooLargeException) {
-                    call.respond(HttpStatusCode.PayloadTooLarge, mapOf("status" to "error", "message" to "File exceeds 20 MiB"))
-                } catch (e: IllegalArgumentException) {
-                    call.respond(HttpStatusCode.BadRequest, mapOf("status" to "error", "message" to e.message.orEmpty()))
+                } catch (e: Exception) {
+                    val multipartLimit =
+                        e.message.orEmpty().let {
+                            it.startsWith("Limit of ${uploadLimit + 1} bytes exceeded while searching for") ||
+                                it.startsWith("Multipart content length exceeds limit ")
+                        }
+                    when {
+                        e is UploadTooLargeException || (e is java.io.IOException && multipartLimit) -> {
+                            call.respond(HttpStatusCode.PayloadTooLarge, mapOf("status" to "error", "message" to "File exceeds 20 MiB"))
+                        }
+
+                        e is IllegalArgumentException -> {
+                            call.respond(HttpStatusCode.BadRequest, mapOf("status" to "error", "message" to e.message.orEmpty()))
+                        }
+
+                        else -> {
+                            throw e
+                        }
+                    }
                 }
             }
 
@@ -153,7 +169,15 @@ fun Application.configureDocumentRoutes(
 
             post("/reprocess_failed") {
                 val request = call.receive<DeleteDocRequest>()
-                call.respond(mapOf("retried_doc_ids" to rag.retryFailedDocuments(request.docIds.toSet())))
+                try {
+                    call.respond(mapOf("retried_doc_ids" to rag.retryFailedDocuments(request.docIds.toSet())))
+                } catch (failure: lightrag.services.DocumentRetryException) {
+                    logger.error(failure) { "Document retry persistence failed" }
+                    call.respond(
+                        HttpStatusCode.InternalServerError,
+                        mapOf("status" to "error", "message" to failure.message, "attempted_doc_ids" to failure.attemptedIds),
+                    )
+                }
             }
 
             get("/status_counts") {
@@ -179,5 +203,7 @@ fun Application.configureDocumentRoutes(
         }
     }
 }
+
+private val logger = KotlinLogging.logger {}
 
 private class UploadTooLargeException : RuntimeException()

@@ -204,22 +204,58 @@ class Neo4jGraphStorage(
         }
     }
 
-    private fun getWorkspaceLabel(): String = workspace
+    private fun getWorkspaceLabel(): String = "LightRAGWorkspace_${workspaceKey(workspace)}"
 
-    private fun normalizeIndexSuffix(workspaceLabel: String): String {
-        var normalized = workspaceLabel.replace(Regex("[^A-Za-z0-9_]+"), "_").trim('_')
-        if (normalized.isEmpty()) {
-            normalized = "base"
-        }
-        if (!normalized[0].isLetter() && normalized[0] != '_') {
-            normalized = "ws_$normalized"
-        }
-        return normalized
-    }
+    private fun workspaceKey(label: String): String =
+        java.util.HexFormat
+            .of()
+            .formatHex(label.toByteArray(Charsets.UTF_8))
 
-    private fun getFulltextIndexName(workspaceLabel: String): String {
-        val suffix = normalizeIndexSuffix(workspaceLabel)
-        return "entity_id_fulltext_idx_$suffix"
+    private fun getFulltextIndexName(workspaceLabel: String): String = "entity_id_fulltext_idx_v2_$workspaceLabel"
+
+    private fun migrateWorkspace(session: Session) {
+        val scopedLabel = getWorkspaceLabel()
+        session.executeWrite { tx ->
+            val collisions =
+                tx
+                    .runLogged(
+                        "MATCH (n:`$scopedLabel`) WHERE coalesce(n._lightrag_workspace, '') <> \$workspace RETURN count(n) AS total",
+                        mapOf("workspace" to workspace),
+                    ).single()["total"]
+                    .asLong()
+            check(collisions == 0L) { "Neo4j label $scopedLabel already contains nodes with unverified workspace ownership" }
+
+            val legacyLabel = workspace.replace("`", "``")
+            val candidates =
+                tx
+                    .runLogged(
+                        """
+                        MATCH (n:`$legacyLabel`)
+                        WHERE n.entity_id IS NOT NULL AND n._lightrag_workspace IS NULL
+                        RETURN elementId(n) AS id, labels(n) AS labels, n.entity_type AS type
+                        """.trimIndent(),
+                    ).list()
+            val owned =
+                candidates.mapNotNull { row ->
+                    val markers = row["labels"].asList { it.asString() }.filterNot { it == row["type"].asString(null) }
+                    when {
+                        markers == listOf(workspace) -> row["id"].asString()
+                        markers.size == 1 -> null
+                        else -> error("Ambiguous legacy Neo4j workspace ownership for node ${row["id"].asString()}")
+                    }
+                }
+            if (owned.isNotEmpty()) {
+                tx
+                    .runLogged(
+                        """
+                        UNWIND ${'$'}ids AS id
+                        MATCH (n:`$legacyLabel`) WHERE elementId(n) = id AND n._lightrag_workspace IS NULL
+                        SET n:`$scopedLabel`, n._lightrag_workspace = ${'$'}workspace
+                        """.trimIndent(),
+                        mapOf("ids" to owned, "workspace" to workspace),
+                    ).consume()
+            }
+        }
     }
 
     private fun isChineseText(text: String): Boolean {
@@ -257,6 +293,7 @@ class Neo4jGraphStorage(
         withContext(Dispatchers.IO) {
             val sessionCfg = sessionConfig()
             validateConnection(uri, sessionCfg)
+            driver!!.session(sessionCfg).use(::migrateWorkspace)
             ensureBTreeIndex(sessionCfg)
             createFulltextIndex(driver!!, getWorkspaceLabel())
         }
@@ -349,15 +386,20 @@ class Neo4jGraphStorage(
         workspaceLabel: String,
     ) {
         val indexName = getFulltextIndexName(workspaceLabel)
-        val legacyIndexName = "entity_id_fulltext_idx"
-
         try {
             driver.session(sessionConfig()).use { neoSession: Session ->
-                val (existingIndex, legacyIndex) = findIndexes(neoSession, indexName, legacyIndexName)
-                migrateLegacyIndex(neoSession, legacyIndexName, legacyIndex, existingIndex, indexName)
-                if (existingIndexIsOnline(existingIndex, indexName)) return
+                val existing =
+                    neoSession
+                        .runLogged("SHOW FULLTEXT INDEXES")
+                        .list()
+                        .map { it.asMap() }
+                        .firstOrNull { it["name"] == indexName }
+                check(existing == null || existing["labelsOrTypes"] == listOf(workspaceLabel)) {
+                    "Neo4j full-text index $indexName is bound to a different workspace label"
+                }
+                if (existingIndexIsOnline(existing, indexName)) return
 
-                dropExistingIndexIfNeeded(neoSession, indexName, existingIndex)
+                dropExistingIndexIfNeeded(neoSession, indexName, existing)
                 createIndexWithFallback(neoSession, indexName, workspaceLabel)
             }
         } catch (e: Neo4jException) {
@@ -373,42 +415,6 @@ class Neo4jGraphStorage(
                     "[$workspace] Failed to create or verify full-text index '$indexName': ${e.message}"
                 }
             }
-        }
-    }
-
-    private fun findIndexes(
-        neoSession: Session,
-        indexName: String,
-        legacyIndexName: String,
-    ): Pair<Map<String, Any>?, Map<String, Any>?> {
-        val indexes = neoSession.runLogged("SHOW FULLTEXT INDEXES").list().map { it.asMap() }
-        var existingIndex: Map<String, Any>? = null
-        var legacyIndex: Map<String, Any>? = null
-
-        for (idx in indexes) {
-            if (idx["name"] == indexName) {
-                existingIndex = idx
-            } else if (idx["name"] == legacyIndexName) {
-                legacyIndex = idx
-            }
-        }
-        return existingIndex to legacyIndex
-    }
-
-    private fun migrateLegacyIndex(
-        neoSession: Session,
-        legacyIndexName: String,
-        legacyIndex: Map<String, Any>?,
-        existingIndex: Map<String, Any>?,
-        targetIndexName: String,
-    ) {
-        if (legacyIndex == null || existingIndex != null) return
-        logger.info { "[$workspace] Found legacy index '$legacyIndexName'. Migrating to '$targetIndexName'." }
-        try {
-            neoSession.runLogged("DROP INDEX $legacyIndexName IF EXISTS").consume()
-            logger.info { "[$workspace] Dropped legacy index '$legacyIndexName'" }
-        } catch (e: Neo4jException) {
-            logger.warn { "[$workspace] Failed to drop legacy index: ${e.message}" }
         }
     }
 
@@ -739,7 +745,7 @@ class Neo4jGraphStorage(
     ) = withContext(Dispatchers.IO) {
         val workspaceLabel = getWorkspaceLabel()
         val properties = nodeData.toMutableMap()
-        val entityType = properties["entity_type"] ?: "UNKNOWN"
+        properties["_lightrag_workspace"] = workspace
         require(properties.containsKey("entity_id")) { "Neo4j: node properties must contain an 'entity_id' field" }
 
         driver!!.session(sessionConfig()).use { neoSession: Session ->
@@ -748,7 +754,6 @@ class Neo4jGraphStorage(
                     """
                     MERGE (n:`$workspaceLabel` {entity_id: ${'$'}entity_id})
                     SET n += ${'$'}properties
-                    SET n:`$entityType`
                     """.trimIndent()
                 tx.runLogged(query, mapOf("entity_id" to nodeId, "properties" to properties)).consume()
                 Unit

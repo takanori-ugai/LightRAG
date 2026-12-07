@@ -166,7 +166,7 @@ class QueryProcessor(
 
         val contextResult = getContextStrForQuery(query, effectiveParam, chunksVdb, systemPrompt)
         if (contextResult.budgetExceeded) return QueryResult(content = QUERY_BUDGET_EXCEEDED)
-        if (contextResult.contextStr.isEmpty()) return null
+        if (contextResult.contextStr.isEmpty()) return QueryResult(content = Prompts.FAIL_RESPONSE)
         val sysPrompt = contextResult.systemPrompt
         if (effectiveParam.onlyNeedPrompt) {
             return QueryResult(

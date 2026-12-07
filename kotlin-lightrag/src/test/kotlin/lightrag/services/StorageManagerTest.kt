@@ -2,6 +2,10 @@ package lightrag.services
 
 import kotlinx.coroutines.runBlocking
 import lightrag.TestEmbeddings
+import lightrag.kg.mongo.MongoDocStatusStorage
+import lightrag.kg.mongo.MongoGraphStorage
+import lightrag.kg.mongo.MongoKVStorage
+import lightrag.kg.mongo.MongoVectorDBStorage
 import lightrag.kg.neo4j.Neo4jDocStatusStorage
 import lightrag.kg.neo4j.Neo4jKVStorage
 import org.junit.Rule
@@ -16,6 +20,44 @@ import kotlin.test.assertNull
 class StorageManagerTest {
     @get:Rule
     val directory = TemporaryFolder()
+
+    @Test
+    fun `explicit reset clears corrupt snapshots before loading them`() =
+        runBlocking {
+            val path = directory.newFile("kv_store_full_docs.json")
+            path.writeText("not a JSON snapshot")
+            val manager = StorageManager(directory.root.path, TestEmbeddings.mockEmbeddingModel(), globalConfig = emptyMap())
+            assertFailsWith<Exception> { manager.initialize() }
+            manager.initialize(resetStorage = true)
+            manager.drop()
+            assertEquals(false, path.exists())
+            manager.close(persistSnapshots = false)
+        }
+
+    @Test
+    fun `selects MongoDB for all four storage families`() {
+        val manager =
+            StorageManager(
+                directory.root.path,
+                TestEmbeddings.mockEmbeddingModel(),
+                globalConfig = emptyMap(),
+                workspace = "alpha",
+                graphStorageName = "MongoGraphStorage",
+                vectorStorageName = "MongoVectorDBStorage",
+                kvStorageName = "MongoKVStorage",
+                docStatusStorageName = "MongoDocStatusStorage",
+                enableLlmCache = true,
+            )
+
+        assertIs<MongoKVStorage>(manager.fullDocs)
+        assertIs<MongoKVStorage>(manager.llmCache)
+        assertIs<MongoDocStatusStorage>(manager.docStatusStorage)
+        assertIs<MongoGraphStorage>(manager.graphStorage)
+        assertIs<MongoVectorDBStorage>(manager.chunksVdb)
+        assertIs<MongoVectorDBStorage>(manager.entitiesVdb)
+        assertIs<MongoVectorDBStorage>(manager.relationshipsVdb)
+        assertEquals("alpha", manager.chunksVdb.workspace)
+    }
 
     @Test
     fun `legacy default storage identity is distinct from an explicit default workspace`() {

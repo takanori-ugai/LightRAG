@@ -381,11 +381,29 @@ fun Application.configureGraphRoutes(rag: LightRAG) {
                                         "entity_name" to request.entityName,
                                     ),
                             )
-                        // A failed embedding leaves no entity. If the graph write fails later,
-                        // retrying the same entity rewrites the deterministic vector ID.
-                        rag.storageManager.entitiesVdb.upsert(vdbData)
-                        rag.storageManager.fullEntities.upsert(mapOf(request.entityName to data))
-                        graph.upsertNode(request.entityName, data)
+                        try {
+                            rag.storageManager.entitiesVdb.upsert(vdbData)
+                            rag.storageManager.fullEntities.upsert(mapOf(request.entityName to data))
+                            graph.upsertNode(request.entityName, data)
+                        } catch (failure: Exception) {
+                            kotlinx.coroutines.withContext(kotlinx.coroutines.NonCancellable) {
+                                // Keep derived rows if the graph commit is ambiguous. A retry can rewrite them.
+                                val absent = runCatching { !graph.hasNode(request.entityName) }
+                                absent.exceptionOrNull()?.takeIf { it !== failure }?.let(failure::addSuppressed)
+                                if (absent.getOrNull() == true) {
+                                    for (cleanup in listOf<suspend () -> Unit>(
+                                        { rag.storageManager.entitiesVdb.delete(vdbData.keys.toList()) },
+                                        { rag.storageManager.fullEntities.delete(listOf(request.entityName)) },
+                                    )) {
+                                        runCatching { cleanup() }
+                                            .exceptionOrNull()
+                                            ?.takeIf { it !== failure }
+                                            ?.let(failure::addSuppressed)
+                                    }
+                                }
+                            }
+                            throw failure
+                        }
 
                         data
                     }
@@ -415,16 +433,11 @@ fun Application.configureGraphRoutes(rag: LightRAG) {
             post("/relation/create") {
                 val request = call.receive<RelationCreateRequest>()
                 val graph = rag.storageManager.chunkEntityRelationGraph
-                if (!graph.hasNode(request.sourceEntity) || !graph.hasNode(request.targetEntity)) {
-                    call.respond(
-                        HttpStatusCode.BadRequest,
-                        mapOf("status" to "error", "message" to "Both source and target entities must exist"),
-                    )
-                    return@post
-                }
-
                 runCatching {
                     rag.storageManager.documentWriteLock.withLock {
+                        require(graph.hasNode(request.sourceEntity) && graph.hasNode(request.targetEntity)) {
+                            "Both source and target entities must exist"
+                        }
                         val data = request.relationData.toMutableMap()
                         data["src_id"] = request.sourceEntity
                         data["tgt_id"] = request.targetEntity
@@ -468,7 +481,7 @@ fun Application.configureGraphRoutes(rag: LightRAG) {
                         "Error creating relation between '${request.sourceEntity}' and '${request.targetEntity}'"
                     }
                     call.respond(
-                        HttpStatusCode.InternalServerError,
+                        if (it is IllegalArgumentException) HttpStatusCode.BadRequest else HttpStatusCode.InternalServerError,
                         mapOf("status" to "error", "message" to "Error creating relation: ${it.message}"),
                     )
                 }

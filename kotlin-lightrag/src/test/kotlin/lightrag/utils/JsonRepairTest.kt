@@ -7,6 +7,16 @@ import kotlin.test.assertFailsWith
 
 class JsonRepairTest {
     @Test
+    fun `recognizes a comment after a closing quote`() {
+        val result = repairModelJson("{description:'Makes tools' /* note */}")
+        assertEquals(
+            "Makes tools",
+            (result as kotlinx.serialization.json.JsonObject)["description"]
+                ?.let { (it as kotlinx.serialization.json.JsonPrimitive).content },
+        )
+    }
+
+    @Test
     fun `matches Python json repair default loads on representative recovery cases`() {
         // Expected values were checked against the json-repair version in uv.lock.
         val cases =

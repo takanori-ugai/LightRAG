@@ -99,6 +99,65 @@ class DocumentPurgeTest {
             Unit
         }
 
+    @Test
+    fun `purge refuses to erase a merged manual contribution`() =
+        runBlocking<Unit> {
+            val model = mockk<ChatModel>()
+            every { model.chat(any<ChatRequest>()) } returns extraction("document contribution")
+            val config = mapOf("llm_model_func" to model, "entity_extract_max_gleaning" to 0)
+            val manager = StorageManager(directory.root.path, TestEmbeddings.mockEmbeddingModel(), globalConfig = config)
+            manager.initialize()
+            try {
+                manager.graphStorage.upsertNode(
+                    "A",
+                    mapOf("entity_id" to "A", "description" to "manual contribution", "source_id" to "manual_creation"),
+                )
+                val service = IngestionService(manager, config, { it.map(Char::code) }, { it.map(Int::toChar).joinToString("") })
+                service.insert("document")
+                val id = computeMd5("document")
+                assertEquals("conflict", service.deleteByDocId(id)["status"])
+                assertTrue(
+                    manager.graphStorage
+                        .getNode("A")
+                        ?.get("description")
+                        .orEmpty()
+                        .contains("manual contribution"),
+                )
+                assertNotNull(manager.fullDocs.getById(id))
+            } finally {
+                manager.close(persistSnapshots = false)
+            }
+        }
+
+    @Test
+    fun `automatic recovery validates saved chunk layout and preserves manual graph records`() =
+        runBlocking<Unit> {
+            val model = mockk<ChatModel>()
+            every { model.chat(any<ChatRequest>()) } returns extraction("saved evidence")
+            val config = mapOf("llm_model_func" to model, "entity_extract_max_gleaning" to 0)
+            val manager = StorageManager(directory.root.path, TestEmbeddings.mockEmbeddingModel(), globalConfig = config)
+            manager.initialize()
+            try {
+                fun service(options: Map<String, Any?>) =
+                    IngestionService(manager, options, { it.map(Char::code) }, { it.map(Int::toChar).joinToString("") })
+                service(config).insert("document evidence")
+                manager.graphStorage.upsertNode("Manual", mapOf("description" to "keep me"))
+                manager.textChunks.drop()
+
+                assertFailsWith<IllegalStateException> {
+                    service(config + mapOf("chunk_token_size" to 5, "chunk_overlap_token_size" to 0)).rebuildDerivedStorageIfEmpty()
+                }
+                assertTrue(manager.graphStorage.hasNode("A"))
+                assertTrue(manager.graphStorage.hasNode("Manual"))
+                service(config).rebuildDerivedStorageIfEmpty()
+                assertEquals("keep me", manager.graphStorage.getNode("Manual")?.get("description"))
+                val id = computeMd5("document evidence")
+                assertNotNull(manager.textChunks.getById(computeMd5("$id:0:document evidence")))
+            } finally {
+                manager.close(persistSnapshots = false)
+            }
+        }
+
     private fun extraction(description: String): ChatResponse =
         ChatResponse
             .builder()

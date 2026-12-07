@@ -19,6 +19,7 @@ internal data class DocumentManifest(
     val nodes: Map<String, List<EntityExtractionResult>> = emptyMap(),
     val edges: Map<String, List<RelationExtractionResult>> = emptyMap(),
     val graphPurged: Boolean = false,
+    val extractionComplete: Boolean = false,
 )
 
 internal fun Map<String, Any>.withManifest(manifest: DocumentManifest): Map<String, Any> =
@@ -146,9 +147,11 @@ private suspend fun StorageManager.purgeGraph(
     val obsoleteNodes = mutableListOf<String>()
     for (name in manifest.nodes.keys) {
         val node = graph.getNode(name)
-        val remaining = node.realSources().filterNot { it in removedIds }
+        val sources = node.realSources()
+        refuseUnrecoverableManualContribution(node, sources, removedIds)
+        val remaining = sources.filterNot { it in removedIds }
         if (remaining.isEmpty()) {
-            if (node == null || node.realSources().any { it in removedIds }) obsoleteNodes.add(name)
+            if (node == null || sources.any { it in removedIds } || node["purge_placeholder"] == "true") obsoleteNodes.add(name)
         } else {
             survivingNodes[name] =
                 remaining.flatMap { id ->
@@ -164,7 +167,9 @@ private suspend fun StorageManager.purgeGraph(
         val first = entries.first()
         val (src, tgt) = listOf(first.srcId, first.tgtId).sorted()
         val edge = graph.getEdge(src, tgt)
-        val remaining = edge.realSources().filterNot { it in removedIds }
+        val sources = edge.realSources()
+        refuseUnrecoverableManualContribution(edge, sources, removedIds)
+        val remaining = sources.filterNot { it in removedIds }
         if (remaining.isEmpty()) {
             if (edge == null || edge.realSources().any { it in removedIds }) obsoleteEdges.add(key to (src to tgt))
         } else {
@@ -207,7 +212,16 @@ private suspend fun StorageManager.purgeGraph(
             // entity description and its embedding while keeping the endpoint.
             entitiesVdb.delete(listOf(computeMd5(name)))
             fullEntities.delete(listOf(name))
-            graph.upsertNode(name, mapOf("entity_id" to name, "entity_type" to "UNKNOWN", "description" to "", "source_id" to ""))
+            graph.upsertNode(
+                name,
+                mapOf(
+                    "entity_id" to name,
+                    "entity_type" to "UNKNOWN",
+                    "description" to "",
+                    "source_id" to "",
+                    "purge_placeholder" to "true",
+                ),
+            )
         }
     }
 }
@@ -218,3 +232,15 @@ private fun Map<String, Any>?.realSources(): List<String> =
         .split(Constants.GRAPH_FIELD_SEP)
         .filter { it.isNotEmpty() && it != "manual_creation" && it != "UNKNOWN" }
         .distinct()
+
+private fun refuseUnrecoverableManualContribution(
+    record: Map<String, String>?,
+    sources: List<String>,
+    removedIds: Set<String>,
+) {
+    if (sources.any { it in removedIds } &&
+        "manual_creation" in record?.get("source_id").orEmpty().split(Constants.GRAPH_FIELD_SEP)
+    ) {
+        throw MissingContributionException("Cannot reconstruct the manual contribution from the document manifest")
+    }
+}

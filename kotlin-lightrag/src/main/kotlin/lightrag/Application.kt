@@ -77,13 +77,21 @@ fun Application.module() {
 
     val resetStorage = System.getenv("LIGHTRAG_RESET_STORAGE")?.equals("true", ignoreCase = true) == true
     runBlocking { storageManager.initialize(resetStorage) }
-    if (resetStorage) {
-        logger.warn { "LIGHTRAG_RESET_STORAGE=true detected. Dropping all configured stores." }
-        val failures = runBlocking { storageManager.drop() }.filterValues { it["status"] != "success" }
-        check(failures.isEmpty()) { "Storage reset failed: $failures" }
-    }
+    try {
+        if (resetStorage) {
+            logger.warn { "LIGHTRAG_RESET_STORAGE=true detected. Dropping all configured stores." }
+            val failures = runBlocking { storageManager.drop() }.filterValues { it["status"] != "success" }
+            check(failures.isEmpty()) { "Storage reset failed: $failures" }
+        }
 
-    runBlocking { rag.rebuildDerivedStorageIfEmpty() }
+        runBlocking { rag.rebuildDerivedStorageIfEmpty() }
+    } catch (failure: Throwable) {
+        runCatching { runBlocking { storageManager.close(persistSnapshots = false) } }
+            .exceptionOrNull()
+            ?.takeIf { it !== failure }
+            ?.let(failure::addSuppressed)
+        throw failure
+    }
     environment.monitor.subscribe(ApplicationStopping) {
         runBlocking { storageManager.close() }
     }

@@ -97,14 +97,14 @@ class LightRAGInsertTest {
                 val content = "This is a test document."
 
                 // First Insert
-                rag.insert(content)
+                val trackId = rag.insert(content)
 
                 var processedDocs: Map<String, DocProcessingStatus> =
                     rag.storageManager.docStatusStorage.getDocsByStatus(DocStatus.PROCESSED)
                 assertEquals(1, processedDocs.size)
 
                 // Second Insert (Same content)
-                rag.insert(content)
+                assertEquals(trackId, rag.insert(content))
 
                 processedDocs = rag.storageManager.docStatusStorage.getDocsByStatus(DocStatus.PROCESSED)
                 assertEquals(1, processedDocs.size, "Should still be 1 document after duplicate insertion")
@@ -138,6 +138,22 @@ class LightRAGInsertTest {
                 assertEquals(setOf(failedId), statuses.getDocsByStatus(DocStatus.FAILED).keys)
                 assertEquals(setOf(failedId), rag.retryFailedDocuments(setOf(processedId, failedId)))
                 assertEquals(setOf(failedId, processedId), statuses.getDocsByStatus(DocStatus.PROCESSED).keys)
+            }
+        }
+
+    @Test
+    fun `explicit retry resumes a pending document left by a prior retry`() =
+        runBlocking {
+            withMockedRag { rag, _ ->
+                val content = "Previously reset document"
+                val id = lightrag.utils.computeMd5(content)
+                rag.insert(content)
+                val statuses = rag.storageManager.docStatusStorage
+                statuses.upsert(mapOf(id to mapOf("status" to DocStatus.PENDING.value)))
+                statuses.indexDoneCallback()
+
+                assertEquals(setOf(id), rag.retryFailedDocuments(setOf(id)))
+                assertEquals(setOf(id), statuses.getDocsByStatus(DocStatus.PROCESSED).keys)
             }
         }
 

@@ -32,10 +32,33 @@ The server accepts `WORKING_DIR` and `WORKSPACE` for file location and workspace
 
 | Variable | Kotlin implementations |
 | --- | --- |
-| `LIGHTRAG_KV_STORAGE` | `JsonKVStorage`, `Neo4jKVStorage` |
-| `LIGHTRAG_DOC_STATUS_STORAGE` | `JsonDocStatusStorage`, `Neo4jDocStatusStorage` |
+| `LIGHTRAG_KV_STORAGE` | `JsonKVStorage`, `Neo4jKVStorage`, `MongoKVStorage` |
+| `LIGHTRAG_DOC_STATUS_STORAGE` | `JsonDocStatusStorage`, `Neo4jDocStatusStorage`, `MongoDocStatusStorage` |
 | `LIGHTRAG_GRAPH_STORAGE` | `InMemoryGraphStorage`, `Neo4jGraphStorage`, `MongoGraphStorage` |
-| `LIGHTRAG_VECTOR_STORAGE` | `InMemoryVectorStorage`, `Neo4jVectorStorage`, `Neo4jEmbeddingStoreVectorStorage` |
+| `LIGHTRAG_VECTOR_STORAGE` | `InMemoryVectorStorage`, `Neo4jVectorStorage`, `Neo4jEmbeddingStoreVectorStorage`, `MongoVectorDBStorage` |
+
+Set `MONGO_URI` and `MONGO_DATABASE` for MongoDB. The server keeps the historical default database `lightrag`. Set `MONGO_DATABASE` or `MONGO_DB` explicitly if an existing deployment uses another database name. `MONGODB_WORKSPACE` overrides the MongoDB collection workspace when set. The graph keeps its existing `MONGO_KG_COLLECTION` naming, with the workspace appended. The other stores use the workspace as a prefix.
+
+```dotenv
+LIGHTRAG_KV_STORAGE=MongoKVStorage
+LIGHTRAG_DOC_STATUS_STORAGE=MongoDocStatusStorage
+LIGHTRAG_GRAPH_STORAGE=MongoGraphStorage
+LIGHTRAG_VECTOR_STORAGE=MongoVectorDBStorage
+```
+
+The vector backend requires MongoDB Vector Search and permission to manage search indexes. It creates a cosine index for each vector collection using the embedding model's dimension. Queries against populated collections require the index to be queryable. Use a fresh workspace or rebuild the vector collections when changing embedding models. Python and Kotlin use different graph layouts and ingestion metadata. Use separate databases or workspaces when running both servers.
+
+
+Neo4j stores workspace membership in a dedicated label and keeps entity type as a property. During startup it adds the new label to legacy nodes with one identifiable workspace label, leaving the legacy labels and relationships intact. Stop older graph writers before upgrading. If startup reports ambiguous legacy ownership, inspect the affected node labels and correct them from the original workspace records before restarting. Workspace full-text indexes are created under new, workspace-specific names.
+
+Run the storage integration tests from the repository root with Docker running:
+
+```bash
+./gradlew :kotlin-lightrag:mongoIntegrationTest
+./gradlew :kotlin-lightrag:neo4jIntegrationTest
+```
+
+Testcontainers starts MongoDB Atlas Local or Neo4j Community Edition on dynamically allocated ports and removes the containers after the tests. The Neo4j suite covers both vector implementations, including the native Neo4j vector index. The suites use deterministic embeddings and require no Atlas account or model credentials. The regular Gradle `test` task runs without Docker.
 
 Set `ENABLE_LLM_CACHE=true` to store query answers with the configured KV backend. The file-backed stores assume a single Kotlin process owns each workspace.
 

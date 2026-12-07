@@ -1,6 +1,7 @@
 package lightrag.services
 
 import io.github.oshai.kotlinlogging.KotlinLogging
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.sync.withLock
 import lightrag.core.types.DocStatus
 import lightrag.operate.GraphMergeText
@@ -56,28 +57,34 @@ class IngestionService(
     ): String =
         storageManager.documentWriteLock.withLock {
             val trackId = generateTrackId("insert")
-            pipelineEnqueueDocuments(input, trackId, fileSources)
+            val recordedTrack = pipelineEnqueueDocuments(input, trackId, fileSources)
             documentProcessor.pipelineProcessEnqueueDocuments()
-            trackId
+            recordedTrack
         }
 
     /** Grants one retry to each selected failed document. */
     suspend fun retryFailedDocuments(docIds: Set<String>): Set<String> =
         storageManager.documentWriteLock.withLock {
             val failed = storageManager.docStatusStorage.getDocsByStatus(DocStatus.FAILED)
+            val pending = storageManager.docStatusStorage.getDocsByStatus(DocStatus.PENDING)
             val retryable =
-                docIds.intersect(failed.keys).filterTo(mutableSetOf()) { id ->
+                docIds.intersect(failed.keys + pending.keys).filterTo(mutableSetOf()) { id ->
                     val doc = storageManager.fullDocs.getById(id)
                     doc != null && doc.manifest()?.graphPurged != true
                 }
             if (retryable.isNotEmpty()) {
-                storageManager.docStatusStorage.upsert(
-                    retryable.associateWith {
-                        mapOf("status" to DocStatus.PENDING.value, "error_msg" to "")
-                    },
-                )
-                storageManager.docStatusStorage.indexDoneCallback()
-                documentProcessor.pipelineProcessEnqueueDocuments()
+                try {
+                    val reset = retryable.intersect(failed.keys)
+                    storageManager.docStatusStorage.upsert(
+                        reset.associateWith { mapOf("status" to DocStatus.PENDING.value, "error_msg" to "") },
+                    )
+                    storageManager.docStatusStorage.indexDoneCallback()
+                    documentProcessor.pipelineProcessEnqueueDocuments()
+                } catch (failure: CancellationException) {
+                    throw failure
+                } catch (failure: Exception) {
+                    throw DocumentRetryException(retryable, failure)
+                }
             }
             retryable
         }
@@ -91,7 +98,15 @@ class IngestionService(
         val uniqueNewDocIds = storageManager.docStatusStorage.filterKeys(uniqueContent.keys)
 
         val newDocs = buildNewDocs(uniqueContent, uniqueNewDocIds, trackId)
-        if (newDocs.isEmpty()) return trackId
+        if (newDocs.isEmpty()) {
+            val tracks =
+                storageManager.docStatusStorage
+                    .getByIds(uniqueContent.keys.toList())
+                    .mapNotNull { (it["track_id"] as? String)?.takeIf(String::isNotBlank) }
+                    .distinct()
+            return tracks.singleOrNull()
+                ?: throw IllegalArgumentException("No new documents were accepted and no shared existing tracking ID is available")
+        }
 
         saveNewDocuments(uniqueContent, uniqueNewDocIds, newDocs)
 
@@ -175,16 +190,14 @@ class IngestionService(
                 return@withLock
             }
 
-            logger.warn { "Derived stores empty but processed docs exist. Rebuilding graph/vector/kvs from persisted full_docs." }
+            for (docId in processedDocs) {
+                val doc = checkNotNull(storageManager.fullDocs.getById(docId)) { "Document $docId is missing" }
+                documentProcessor.validateRecoveryLayout(docId, doc)
+            }
 
-            // Clear derived stores
-            storageManager.chunkEntityRelationGraph.drop()
-            storageManager.chunksVdb.drop()
-            storageManager.entitiesVdb.drop()
-            storageManager.relationshipsVdb.drop()
-            storageManager.fullEntities.drop()
-            storageManager.fullRelations.drop()
-            storageManager.textChunks.drop()
+            // Replay saved contributions without clearing stores. Existing manual records
+            // and data in stores unaffected by the loss remain available.
+            logger.warn { "Derived stores incomplete. Replaying processed documents from persisted full_docs." }
 
             // Mark processed docs back to pending and re-run pipeline
             val resetStatuses =
@@ -195,6 +208,7 @@ class IngestionService(
                     )
                 }
             storageManager.docStatusStorage.upsert(resetStatuses)
+            storageManager.docStatusStorage.indexDoneCallback()
             documentProcessor.pipelineProcessEnqueueDocuments()
         }
 
@@ -212,3 +226,8 @@ class IngestionService(
     suspend fun deleteByDocId(docId: String): Map<String, String> =
         storageManager.documentWriteLock.withLock { storageManager.purgeDocument(docId, GraphMergeText(globalConfig, tokenizer)) }
 }
+
+internal class DocumentRetryException(
+    val attemptedIds: Set<String>,
+    cause: Exception,
+) : IllegalStateException("Some document retries could not be persisted", cause)

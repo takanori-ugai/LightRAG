@@ -10,7 +10,7 @@ internal const val QUERY_BUDGET_EXCEEDED = "The system prompt, query, and conver
 
 private const val CHUNK_TOKEN_RESERVE = 200
 private const val HEADING_SEPARATOR = " → "
-private val placeholders = Regex("\\{([a-z_]+)}")
+private val placeholders = Regex("\\{\\{([a-z_]+)}}|\\{([a-z_]+)}")
 private val headingWhitespace = Regex("(?U)\\s+")
 
 private val logger = KotlinLogging.logger {}
@@ -43,7 +43,12 @@ internal fun renderQueryTemplate(
     values: Map<String, String>,
 ): String =
     placeholders.replace(template) { match ->
-        values[match.groupValues[1]] ?: match.value
+        val escaped = match.groups[1]?.value
+        if (escaped != null) {
+            if (escaped in values || escaped in setOf("context_data", "content_data")) "{$escaped}" else match.value
+        } else {
+            values[match.groupValues[2]] ?: match.value
+        }
     }
 
 internal fun renderQuerySystemPrompt(

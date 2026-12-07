@@ -68,10 +68,7 @@ class Neo4jKVStorage(
         val username = System.getenv("NEO4J_USERNAME") ?: cfg?.username
         val password = System.getenv("NEO4J_PASSWORD") ?: cfg?.password
 
-        if (uri == null) {
-            logger.error { "Neo4jKVStorage[$namespace] NEO4J_URI not configured" }
-            return
-        }
+        check(!uri.isNullOrBlank()) { "Neo4jKVStorage[$namespace] NEO4J_URI not configured" }
 
         val auth =
             if (username != null && password != null) {

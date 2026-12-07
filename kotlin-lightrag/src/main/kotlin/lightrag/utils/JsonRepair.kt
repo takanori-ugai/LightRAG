@@ -241,7 +241,7 @@ private class RepairParser(
         val next = afterWhitespace(cursor + 1)
         val char = source.getOrNull(next) ?: return true
         if (key) return char == ':' || char == '=' || char in ",;}]"
-        if (char in ",;]})" || char == '#') return true
+        if (char in ",;]})" || char == '#' || source.startsWith("//", next) || source.startsWith("/*", next)) return true
         if (closing == '}' && looksLikeMember(next)) return true
         return closing != '}' && next > cursor + 1 &&
             (char in quotes.keys || char in "[{" || char.isDigit() || char == '-')

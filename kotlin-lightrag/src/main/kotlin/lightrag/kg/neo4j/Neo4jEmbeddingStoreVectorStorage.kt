@@ -162,10 +162,7 @@ class Neo4jEmbeddingStoreVectorStorage(
         val username = System.getenv("NEO4J_USERNAME") ?: cfg?.username
         val password = System.getenv("NEO4J_PASSWORD") ?: cfg?.password
 
-        if (uri == null) {
-            logger.error { "Neo4jEmbeddingStoreVectorStorage[$namespace] NEO4J_URI not configured" }
-            return
-        }
+        check(!uri.isNullOrBlank()) { "Neo4jEmbeddingStoreVectorStorage[$namespace] NEO4J_URI not configured" }
 
         val auth =
             if (username != null && password != null) {
@@ -351,7 +348,7 @@ class Neo4jEmbeddingStoreVectorStorage(
                     val props = record["props"].asMap()
                     val vector =
                         record["embedding"]?.let { value ->
-                            value.asList { (it as Number).toFloat() }
+                            value.asList { it.asDouble().toFloat() }
                         } ?: emptyList()
                     val meta = mapPropertiesToRaw(props)
                     val entityId = props[idProp]?.toString() ?: return@mapNotNull null
@@ -386,7 +383,7 @@ class Neo4jEmbeddingStoreVectorStorage(
                     .mapNotNull { record ->
                         val id = record["id"]?.asString() ?: return@mapNotNull null
                         val vec =
-                            record["embedding"]?.asList { (it as Number).toFloat() } ?: emptyList()
+                            record["embedding"]?.asList { it.asDouble().toFloat() } ?: emptyList()
                         id to vec
                     }.toMap()
             } ?: emptyMap()

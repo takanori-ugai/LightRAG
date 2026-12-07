@@ -16,7 +16,10 @@ import lightrag.kg.json.JsonDocStatusStorage
 import lightrag.kg.json.JsonKVStorage
 import lightrag.kg.memory.InMemoryGraphStorage
 import lightrag.kg.memory.InMemoryVectorStorage
+import lightrag.kg.mongo.MongoDocStatusStorage
 import lightrag.kg.mongo.MongoGraphStorage
+import lightrag.kg.mongo.MongoKVStorage
+import lightrag.kg.mongo.MongoVectorDBStorage
 import lightrag.kg.neo4j.Neo4jDocStatusStorage
 import lightrag.kg.neo4j.Neo4jEmbeddingStoreVectorStorage
 import lightrag.kg.neo4j.Neo4jGraphStorage
@@ -55,6 +58,7 @@ class StorageManager(
     }
 
     // Existing unscoped stores used "default". The reserved prefix cannot be supplied as a workspace.
+    private val mongoWorkspace = workspace
     private val backendWorkspace =
         when (workspace) {
             "" -> "default"
@@ -70,6 +74,7 @@ class StorageManager(
     private fun createKv(namespace: String): BaseKVStorage =
         when (kvStorageName) {
             "JsonKVStorage" -> JsonKVStorage(namespace, backendWorkspace, fileSettings, embeddingModel)
+            "MongoKVStorage" -> MongoKVStorage(namespace, mongoWorkspace, settings, embeddingModel)
             "Neo4jKVStorage" -> Neo4jKVStorage(namespace, backendWorkspace, settings, embeddingModel)
             else -> throw IllegalArgumentException("Unknown KV storage: $kvStorageName")
         }
@@ -77,6 +82,7 @@ class StorageManager(
     val docStatusStorage: DocStatusStorage =
         docStatusStorageOverride ?: when (docStatusStorageName) {
             "JsonDocStatusStorage" -> JsonDocStatusStorage("doc_status", backendWorkspace, fileSettings, embeddingModel)
+            "MongoDocStatusStorage" -> MongoDocStatusStorage("doc_status", mongoWorkspace, settings, embeddingModel)
             "Neo4jDocStatusStorage" -> Neo4jDocStatusStorage("doc_status", backendWorkspace, settings, embeddingModel)
             else -> throw IllegalArgumentException("Unknown document-status storage: $docStatusStorageName")
         }
@@ -111,6 +117,16 @@ class StorageManager(
                     globalConfig = globalConfig,
                     embeddingFunc = embeddingModel,
                     cosineThreshold = addonConfig.cosineBetterThreshold,
+                )
+            }
+
+            "MongoVectorDBStorage" -> {
+                MongoVectorDBStorage(
+                    namespace,
+                    mongoWorkspace,
+                    globalConfig,
+                    embeddingModel,
+                    addonConfig.cosineBetterThreshold ?: 0.2,
                 )
             }
 
@@ -163,7 +179,9 @@ class StorageManager(
     val chunkEntityRelationGraph: BaseGraphStorage =
         when (graphStorageName) {
             "MongoGraphStorage" -> {
-                MongoGraphStorage("chunk_entity_relation_graph", settings, embeddingModel)
+                MongoGraphStorage("chunk_entity_relation_graph", settings, embeddingModel) { id ->
+                    textChunks.getById(id) != null
+                }
             }
 
             "Neo4jGraphStorage" -> {
@@ -240,7 +258,14 @@ class StorageManager(
         try {
             for (storage in storages) {
                 opened.add(storage)
-                if (resetStorage && storage is JsonDocStatusStorage) continue
+                if (resetStorage &&
+                    (
+                        storage is JsonDocStatusStorage || storage is JsonKVStorage ||
+                            storage is InMemoryGraphStorage || storage is InMemoryVectorStorage
+                    )
+                ) {
+                    continue
+                }
                 storage.initialize()
             }
             if (!resetStorage) {
@@ -270,7 +295,7 @@ class StorageManager(
         storages.forEach { it.indexDoneCallback() }
     }
 
-    suspend fun close() =
+    suspend fun close(persistSnapshots: Boolean = true) =
         documentWriteLock.withLock {
             var failure: Throwable? = null
 
@@ -283,8 +308,10 @@ class StorageManager(
                 }
             }
             withContext(NonCancellable) {
-                for (storage in storages) {
-                    runCatching { storage.indexDoneCallback() }.exceptionOrNull()?.let(::collect)
+                if (persistSnapshots) {
+                    for (storage in storages) {
+                        runCatching { storage.indexDoneCallback() }.exceptionOrNull()?.let(::collect)
+                    }
                 }
                 for (storage in storages.asReversed()) {
                     runCatching { storage.finalize() }.exceptionOrNull()?.let(::collect)

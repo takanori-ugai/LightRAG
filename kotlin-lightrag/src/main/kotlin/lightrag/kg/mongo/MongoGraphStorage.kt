@@ -29,6 +29,7 @@ class MongoGraphStorage(
     override val namespace: String,
     override val globalConfig: Map<String, Any?>,
     override val embeddingFunc: EmbeddingModel,
+    private val legacyChunkExists: suspend (String) -> Boolean = { true },
 ) : BaseGraphStorage {
     /**
      * The workspace of the storage.
@@ -40,21 +41,21 @@ class MongoGraphStorage(
     private lateinit var nodesCollection: MongoCollection<Document>
     private lateinit var edgesCollection: MongoCollection<Document>
 
-    private val uri: String =
-        globalConfig["mongo_uri"] as? String ?: System.getenv("MONGO_URI") ?: "mongodb://0.0.0.0:27017/?directConnection=true"
-    private val dbName: String = globalConfig["mongo_database"] as? String ?: System.getenv("MONGO_DATABASE") ?: "LightRAG"
     private val collectionName: String =
-        (System.getenv("MONGO_KG_COLLECTION") ?: "MDB_KG") + if (workspace.isEmpty()) "" else "_$workspace"
+        (System.getenv("MONGO_KG_COLLECTION") ?: "MDB_KG") +
+            (System.getenv("MONGODB_WORKSPACE")?.takeIf { it.isNotBlank() } ?: workspace).let {
+                if (it.isEmpty()) "" else "_$it"
+            }
 
     /**
      * Initializes the storage by creating a MongoDB client and getting the database and collections.
      */
     override suspend fun initialize() {
         logger.info {
-            "Initializing MongoGraphStorage with URI: $uri, DB: $dbName, Collection: $collectionName"
+            "Initializing MongoGraphStorage collection $collectionName"
         }
-        client = MongoClient.create(uri)
-        database = client.getDatabase(dbName)
+        client = openMongoClient(globalConfig)
+        database = mongoDatabase(client, globalConfig)
         // We will store both nodes and edges in the same collection
 
         // Let's assume we use the collection name provided.
@@ -306,7 +307,7 @@ class MongoGraphStorage(
                 edgePayload(src, tgt, rows).orEmpty() + mapOf("source" to src, "target" to tgt)
             }
 
-    private fun edgePayload(
+    private suspend fun edgePayload(
         src: String,
         tgt: String,
         rows: List<Document>,
@@ -315,7 +316,13 @@ class MongoGraphStorage(
         val canonical = rows.firstOrNull { it["_id"] == id }
         if (canonical != null) return canonical.edgeProperties().mapValues { it.value.toString() }
 
-        val legacy = rows.sortedBy { it["_id"].toString() }.map { it.edgeProperties().mapValues { entry -> entry.value.toString() } }
+        val legacy =
+            rows.sortedBy { it["_id"].toString() }.map { row ->
+                val fields = row.edgeProperties().mapValues { it.value.toString() }
+                val attribution = fields["source_id"]
+                val oldEndpointFallback = attribution == row["src_id"] && row["target_id"] == row["tgt_id"]
+                if (attribution != null && oldEndpointFallback && !legacyChunkExists(attribution)) fields - "source_id" else fields
+            }
         val first = legacy.firstOrNull() ?: return null
         if (legacy.size == 1) return first
         // Preserve each legacy row's attribution when the next write replaces the pair.

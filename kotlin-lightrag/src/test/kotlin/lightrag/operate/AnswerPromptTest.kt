@@ -32,6 +32,14 @@ class AnswerPromptTest {
         )
 
     @Test
+    fun `escaped context placeholders remain literal in one-pass rendering`() {
+        assertEquals(
+            "{context_data} evidence {context_data}",
+            renderQueryTemplate("{{context_data}} {context_data}", mapOf("context_data" to "evidence {context_data}")),
+        )
+    }
+
+    @Test
     fun `KG streaming and synchronous paths use the same structured prompt without caching history`() =
         runBlocking {
             val chat = mockk<ChatModel>()
@@ -94,7 +102,8 @@ class AnswerPromptTest {
             val chat = mockk<ChatModel>()
             val messages = slot<List<ChatMessage>>()
             val answer = "The user can inspect the model. ".repeat(30)
-            every { chat.chat(capture(messages)) } returns response(answer, FinishReason.LENGTH)
+            every { chat.chat(capture(messages)) } returnsMany
+                listOf(response(answer, FinishReason.STOP), response(answer, FinishReason.LENGTH))
             val chunks = mockk<BaseVectorStorage>(relaxed = true)
             coEvery { chunks.query("Next?", any(), any()) } returns listOf(mapOf("id" to "one", "content" to "Evidence"))
             val cache = mockk<BaseKVStorage>()

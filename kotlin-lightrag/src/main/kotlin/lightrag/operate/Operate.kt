@@ -379,8 +379,9 @@ private fun <T> preferDetailed(
     description: (T) -> String,
 ) {
     for ((key, candidates) in additions) {
-        val oldLength = base[key]?.firstOrNull()?.let(description)?.length ?: -1
-        if (description(candidates.first()).length > oldLength) base[key] = candidates
+        val oldLength = base[key]?.maxOfOrNull { description(it).length } ?: -1
+        val newLength = candidates.maxOfOrNull { description(it).length } ?: -1
+        if (newLength > oldLength) base[key] = candidates
     }
 }
 
@@ -441,18 +442,23 @@ suspend fun mergeNodesAndEdges(
         val sourceIds = mergeGraphFields(existing["source_id"], entityList.map { it.sourceId })
         val filePath = mergeGraphFields(existing["file_path"], entityList.map { it.filePath })
         val typeCounts =
-            (entityList.map { it.entityType } + listOfNotNull(existing["entity_type"]))
-                .mapNotNull(::normalizeExtractedType)
+            (
+                entityList
+                    .filterNot { it.sourceId in existing["source_id"].orEmpty().split(Constants.GRAPH_FIELD_SEP) }
+                    .map { it.entityType } + listOfNotNull(existing["entity_type"])
+            ).mapNotNull(::normalizeExtractedType)
                 .filter { it != "unknown" }
                 .groupingBy { it }
                 .eachCount()
-        val majorityType = typeCounts.maxByOrNull { it.value }?.key ?: "UNKNOWN"
+        val majorityType =
+            typeCounts.entries.minWithOrNull(compareByDescending<Map.Entry<String, Int>> { it.value }.thenBy { it.key })?.key ?: "UNKNOWN"
 
         val nodeData =
             existing +
                 mapOf(
                     "entity_id" to name,
                     "entity_type" to majorityType,
+                    "purge_placeholder" to "false",
                     "description" to description,
                     "source_id" to sourceIds,
                     "file_path" to filePath,

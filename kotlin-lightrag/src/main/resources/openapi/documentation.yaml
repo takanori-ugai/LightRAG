@@ -117,9 +117,21 @@ paths:
                 items:
                   $ref: '#/components/schemas/DeleteDocResult'
         '404':
-          description: None of the requested documents exist
+          description: All requested documents returned not_found.
+          content:
+            application/json:
+              schema:
+                type: array
+                items:
+                  $ref: '#/components/schemas/DeleteDocResult'
         '409':
-          description: At least one document lacks usable graph attribution
+          description: At least one document lacks usable graph attribution. Other documents in the response may already have been deleted.
+          content:
+            application/json:
+              schema:
+                type: array
+                items:
+                  $ref: '#/components/schemas/DeleteDocResult'
   /documents/reprocess_failed:
     post:
       summary: Retry selected failed documents
@@ -140,6 +152,21 @@ paths:
                 type: object
                 properties:
                   retried_doc_ids:
+                    type: array
+                    items:
+                      type: string
+        '500':
+          description: Persistence failed after retry processing began. Some attempted documents may already have completed.
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  status:
+                    type: string
+                  message:
+                    type: string
+                  attempted_doc_ids:
                     type: array
                     items:
                       type: string
@@ -622,7 +649,7 @@ components:
           default: 20
         enable_rerank:
           type: boolean
-          default: true
+          description: When omitted, follows RERANK_BY_DEFAULT. When that setting is unset, reranking defaults to true.
         max_token_for_text_unit:
           type: integer
       required:
