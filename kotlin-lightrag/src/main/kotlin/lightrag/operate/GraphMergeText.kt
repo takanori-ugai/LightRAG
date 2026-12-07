@@ -23,46 +23,36 @@ internal class GraphMergeText(
     ): String {
         val chat = model ?: return fragments.joinToString(Constants.GRAPH_FIELD_SEP)
 
-        fun summarize(descriptions: List<String>): String =
-            chat.chat(render(type, name, descriptions)).trim().ifBlank { descriptions.joinToString(Constants.GRAPH_FIELD_SEP) }
-
         var descriptions = fragments
         while (descriptions.size > 1) {
-            val counts = descriptions.map { tokenizer(it).size }
-            val total = counts.sum()
-            if (total <= contextSize || descriptions.size <= 2) {
-                return if (descriptions.size < threshold && total < maxDescriptionTokens) {
-                    descriptions.joinToString(Constants.GRAPH_FIELD_SEP)
-                } else {
-                    summarize(descriptions)
-                }
-            }
+            val total = descriptions.sumOf { tokenizer(it).size }
+            if (descriptions.size < threshold && total < maxDescriptionTokens) break
 
             val batches = mutableListOf<List<String>>()
-            var batch = mutableListOf<String>()
-            var batchTokens = 0
-            for ((index, description) in descriptions.withIndex()) {
-                val tokens = counts[index]
-                if (batch.isNotEmpty() && batchTokens + tokens > contextSize) {
-                    if (batch.size == 1) {
-                        // Pair oversized fragments so every reduction makes progress.
-                        batch.add(description)
-                        batches.add(batch)
-                        batch = mutableListOf()
-                        batchTokens = 0
-                        continue
-                    }
+            var batch = emptyList<String>()
+            for (description in descriptions) {
+                val next = batch + description
+                if (batch.isNotEmpty() && tokenizer(render(type, name, next)).size > contextSize) {
                     batches.add(batch)
-                    batch = mutableListOf()
-                    batchTokens = 0
+                    batch = listOf(description)
+                } else {
+                    batch = next
                 }
-                batch.add(description)
-                batchTokens += tokens
             }
             if (batch.isNotEmpty()) batches.add(batch)
-            descriptions = batches.map { if (it.size == 1) it.single() else summarize(it) }
+            // If even two fragments cannot share a prompt, retain their text verbatim.
+            if (batches.size == descriptions.size) break
+            descriptions =
+                batches.map { items ->
+                    val prompt = render(type, name, items)
+                    if (items.size == 1 || tokenizer(prompt).size > contextSize) {
+                        items.joinToString(Constants.GRAPH_FIELD_SEP)
+                    } else {
+                        chat.chat(prompt).trim().ifBlank { items.joinToString(Constants.GRAPH_FIELD_SEP) }
+                    }
+                }
         }
-        return descriptions.singleOrNull().orEmpty()
+        return descriptions.joinToString(Constants.GRAPH_FIELD_SEP)
     }
 
     private val embeddingLimit = (config["embedding_token_limit"] as? Number)?.toInt() ?: 0
@@ -96,15 +86,6 @@ internal class GraphMergeText(
             .replace("{description_name}", name)
             .replace("{description_list}", summaryLines(fragments))
 
-    private fun summaryLines(fragments: List<String>): String {
-        val lines = mutableListOf<String>()
-        var tokens = 0
-        for (fragment in fragments) {
-            val line = "{\"Description\": ${Json.encodeToString(fragment)}}"
-            tokens += tokenizer(if (lines.isEmpty()) line else "\n$line").size
-            if (tokens > contextSize) break
-            lines.add(line)
-        }
-        return lines.joinToString("\n")
-    }
+    private fun summaryLines(fragments: List<String>): String =
+        fragments.joinToString("\n") { "{\"Description\": ${Json.encodeToString(it)}}" }
 }

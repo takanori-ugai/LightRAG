@@ -204,7 +204,12 @@ private suspend fun StorageManager.purgeGraph(
         val sources = entityChunks.trackedSources(name, node?.get("source_id"))
         refuseUnrecoverableManualContribution(node, sources, removedIds)
         val remaining = sources.filterNot { it in removedIds }
-        if (sources.none { it in removedIds } && node?.get("source_id").graphSources().none { it in removedIds }) continue
+        val sourceFreePlaceholder = sources.isEmpty() && node?.get("purge_placeholder") == "true"
+        if (!sourceFreePlaceholder && sources.none { it in removedIds } &&
+            node?.get("source_id").graphSources().none { it in removedIds }
+        ) {
+            continue
+        }
         nodeSources[name] = remaining
         if (remaining.isEmpty()) {
             obsoleteNodes.add(name)
@@ -296,8 +301,8 @@ private suspend fun StorageManager.purgeGraph(
     graph.indexDoneCallback()
     entitiesVdb.indexDoneCallback()
     relationshipsVdb.indexDoneCallback()
-    for ((key, ids) in edgeSources) relationChunks.writeSources(key, ids)
-    for ((name, ids) in nodeSources) entityChunks.writeSources(name, ids)
+    relationChunks.writeSources(edgeSources)
+    entityChunks.writeSources(nodeSources)
 }
 
 private fun refuseUnrecoverableManualContribution(

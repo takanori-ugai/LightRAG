@@ -6,6 +6,7 @@ import dev.langchain4j.model.chat.ChatModel
 import dev.langchain4j.model.chat.request.ChatRequest
 import dev.langchain4j.model.chat.request.ChatRequestParameters
 import dev.langchain4j.model.chat.response.ChatResponse
+import io.mockk.coEvery
 import io.mockk.coVerify
 import io.mockk.every
 import io.mockk.mockk
@@ -13,12 +14,14 @@ import io.mockk.verify
 import kotlinx.coroutines.runBlocking
 import lightrag.TestEmbeddings
 import lightrag.core.Constants
+import lightrag.core.types.BaseKVStorage
 import lightrag.core.types.BaseVectorStorage
 import lightrag.kg.memory.InMemoryGraphStorage
 import lightrag.kg.memory.InMemoryVectorStorage
 import lightrag.utils.computeMd5
 import org.junit.Test
 import kotlin.test.assertEquals
+import kotlin.test.assertFailsWith
 import kotlin.test.assertNotNull
 import kotlin.test.assertNull
 import kotlin.test.assertTrue
@@ -180,6 +183,94 @@ class GraphGenerationTest {
                     },
                 )
             }
+        }
+
+    @Test
+    fun `hidden FIFO evidence is counted once and tracked on existing endpoints`() =
+        runBlocking {
+            val graph = InMemoryGraphStorage("test", "test", embeddingFunc = mockk())
+            val vectors = mockk<BaseVectorStorage>(relaxed = true)
+            val entityTracking = mockk<BaseKVStorage>(relaxed = true)
+            coEvery { entityTracking.getById(any()) } returns null
+            graph.upsertNode("A", mapOf("entity_id" to "A"))
+            val edges =
+                mapOf(
+                    "A#B" to
+                        listOf(
+                            RelationExtractionResult("A", "B", "old", "link", 1.0, "old"),
+                            RelationExtractionResult("A", "B", "new", "link", 1.0, "new"),
+                        ),
+                )
+            val limits = GraphSourceLimits(mapOf("source_ids_limit_method" to "FIFO", "max_source_ids_per_relation" to 1))
+            repeat(2) {
+                mergeNodesAndEdges(emptyMap(), edges, graph, vectors, vectors, sourceLimits = limits, entityChunks = entityTracking)
+            }
+            assertEquals("2.0", graph.getEdge("A", "B")?.get("weight"))
+            assertEquals("new", graph.getEdge("A", "B")?.get("source_id"))
+            coVerify {
+                entityTracking.upsert(match { it["A"]?.get("chunk_ids") == listOf("old", "new") })
+            }
+        }
+
+    @Test
+    fun `KEEP replay cannot promote a hidden tracking candidate`() =
+        runBlocking {
+            val graph = InMemoryGraphStorage("test", "test", embeddingFunc = mockk())
+            val vectors = mockk<BaseVectorStorage>(relaxed = true)
+            val tracking = mockk<BaseKVStorage>(relaxed = true)
+            val rows = mutableMapOf<String, Map<String, Any>>()
+            coEvery { tracking.getById(any()) } answers { rows[firstArg<String>()] }
+            coEvery { tracking.upsert(any()) } answers { rows.putAll(firstArg()) }
+            val limits = GraphSourceLimits(mapOf("max_source_ids_per_relation" to 1))
+            for (source in listOf("old", "new", "new")) {
+                val edges = mapOf("A#B" to listOf(RelationExtractionResult("A", "B", source, "link", 1.0, source)))
+                mergeNodesAndEdges(emptyMap(), edges, graph, vectors, vectors, sourceLimits = limits, relationChunks = tracking)
+            }
+            assertEquals(listOf("old", "new"), rows["A#B"]?.get("chunk_ids"))
+            assertEquals("old", graph.getEdge("A", "B")?.get("description"))
+            assertEquals("1.0", graph.getEdge("A", "B")?.get("weight"))
+        }
+
+    @Test
+    fun `source retirement survives a tracking failure after the graph commits`() =
+        runBlocking {
+            val tracking = mockk<BaseKVStorage>(relaxed = true)
+            val journal = mockk<BaseKVStorage>(relaxed = true)
+            var row = mapOf<String, Any>("chunk_ids" to listOf("old", "hidden"))
+            var pending: Map<String, Any>? = null
+            var visible = "old"
+            var fail = true
+            coEvery { tracking.getById("edge") } answers { row }
+            coEvery { tracking.upsert(any()) } answers {
+                val next = firstArg<Map<String, Map<String, Any>>>().getValue("edge")
+                if (fail && "old" !in (next["chunk_ids"] as List<*>)) error("tracking unavailable")
+                row = next
+            }
+            coEvery { journal.getById("edit") } answers { pending }
+            coEvery { journal.upsert(any()) } answers { pending = firstArg<Map<String, Map<String, Any>>>().getValue("edit") }
+            coEvery { journal.delete(listOf("edit")) } answers { pending = null }
+
+            suspend fun edit() = tracking.updateSources("edge", visible, "new", journal, "edit") { visible = "new" }
+            assertFailsWith<IllegalStateException> { edit() }
+            assertEquals("new", visible)
+            fail = false
+            edit()
+            assertEquals(listOf("hidden", "new"), row["chunk_ids"])
+            assertNull(pending)
+        }
+
+    @Test
+    fun `summary retains evidence that cannot share a complete rendered prompt`() =
+        runBlocking {
+            val model = mockk<ChatModel>()
+            val fragments = listOf("first", "\"\nsecond")
+            val text =
+                GraphMergeText(
+                    mapOf("summary_model_func" to model, "force_llm_summary_on_merge" to 2, "summary_context_size" to 100),
+                    { it.map(Char::code) },
+                )
+            assertEquals(fragments.joinToString(Constants.GRAPH_FIELD_SEP), text.describe("Entity", "A", fragments))
+            verify(exactly = 0) { model.chat(any<String>()) }
         }
 
     @Test

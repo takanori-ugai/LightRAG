@@ -394,26 +394,40 @@ suspend fun mergeNodesAndEdges(
     rebuiltEntitySources: Map<String, List<String>> = emptyMap(),
     rebuiltRelationSources: Map<String, List<String>> = emptyMap(),
 ) {
-    suspend fun writeNode(
+    val stagedNodes = mutableMapOf<String, Map<String, String>>()
+    val stagedWrites = mutableListOf<suspend () -> Unit>()
+    val nodeTracking = mutableMapOf<String, List<String>>()
+    val edgeTracking = mutableMapOf<String, List<String>>()
+
+    fun accepts(
+        source: String,
+        visible: List<String>,
+        full: List<String>,
+    ): Boolean = if (mergeExisting) sourceLimits.accepts(source, visible) else source in visible.ifEmpty { full.take(1) }
+
+    fun stageNode(
         name: String,
         data: Map<String, String>,
     ) {
         val content = embeddingContent("$name\n${data["description"].orEmpty()}")
-        knowledgeGraphInst.upsertNode(name, data)
-        entitiesVdb.upsert(
-            mapOf(
-                entityVectorId(name) to
-                    mapOf(
-                        "content" to content,
-                        "entity_name" to name,
-                        "entity_type" to (data["entity_type"] ?: "UNKNOWN"),
-                        "created_at" to (data["created_at"]?.toLongOrNull() ?: 0L),
-                        "source_id" to data["source_id"].orEmpty(),
-                        "file_path" to (data["file_path"] ?: "unknown_source"),
-                    ),
-            ),
-        )
-        entitiesVdb.delete(listOf(computeMd5(name)))
+        stagedNodes[name] = data
+        stagedWrites.add {
+            knowledgeGraphInst.upsertNode(name, data)
+            entitiesVdb.upsert(
+                mapOf(
+                    entityVectorId(name) to
+                        mapOf(
+                            "content" to content,
+                            "entity_name" to name,
+                            "entity_type" to (data["entity_type"] ?: "UNKNOWN"),
+                            "created_at" to (data["created_at"]?.toLongOrNull() ?: 0L),
+                            "source_id" to data["source_id"].orEmpty(),
+                            "file_path" to (data["file_path"] ?: "unknown_source"),
+                        ),
+                ),
+            )
+            entitiesVdb.delete(listOf(computeMd5(name)))
+        }
     }
 
     for ((name, candidates) in nodes) {
@@ -423,9 +437,9 @@ suspend fun mergeNodesAndEdges(
         val visible = sourceLimits.visible(full, relation = false)
         val accepted =
             candidates.filter {
-                if (mergeExisting) sourceLimits.accepts(it.sourceId, previous, visible) else it.sourceId in visible
+                accepts(it.sourceId, visible, full)
             }
-        entityChunks.writeSources(name, full)
+        nodeTracking[name] = full
         if (existing.isNotEmpty() && accepted.isEmpty()) continue
 
         val newDescriptions =
@@ -455,21 +469,23 @@ suspend fun mergeNodesAndEdges(
                     "file_path" to sourceLimits.paths(existing["file_path"].graphSources() + accepted.map { it.filePath }),
                     "created_at" to Instant.now().epochSecond.toString(),
                 ) + fragmentMetadata(description, fragments)
-        writeNode(name, data)
+        stageNode(name, data)
     }
 
     for ((key, candidates) in edges) {
         val first = candidates.first()
         val (src, tgt) = listOf(first.srcId, first.tgtId).sorted()
         val existing = if (mergeExisting) knowledgeGraphInst.getEdge(src, tgt).orEmpty() else emptyMap()
-        val previous = if (mergeExisting) relationChunks.trackedSources(key, existing["source_id"]) else emptyList()
+        // Legacy rows can establish applied evidence only from their visible projection.
+        val appliedBefore = existing["applied_source_ids"] ?: existing["source_id"]
+        val previous = if (mergeExisting) relationChunks.trackedSources(key, appliedBefore) else emptyList()
         val full = rebuiltRelationSources[key] ?: (previous + candidates.map { it.sourceId }).filter(::isEvidence).distinct()
         val visible = sourceLimits.visible(full, relation = true)
         val accepted =
             candidates.filter {
-                if (mergeExisting) sourceLimits.accepts(it.sourceId, previous, visible) else it.sourceId in visible
+                accepts(it.sourceId, visible, full)
             }
-        relationChunks.writeSources(key, full)
+        edgeTracking[key] = full
         if (existing.isNotEmpty() && accepted.isEmpty()) continue
 
         val newDescriptions =
@@ -487,7 +503,8 @@ suspend fun mergeNodesAndEdges(
                 .filter(String::isNotEmpty)
                 .toSortedSet()
                 .joinToString(",")
-        val oldSources = existing["source_id"].graphSources().toSet()
+        val oldSources = appliedBefore.realGraphSources().toSet()
+        val applied = (oldSources + accepted.map { it.sourceId }.filter(::isEvidence)).joinToString(Constants.GRAPH_FIELD_SEP)
         val addedWeight = accepted.filter { isEvidence(it.sourceId) && it.sourceId !in oldSources }.sumOf { it.weight }
         val oldWeight = if (existing.isEmpty()) 0.0 else existing["weight"]?.toDoubleOrNull()?.takeIf(Double::isFinite) ?: 1.0
         val weight = maxOf(oldWeight + addedWeight, visible.size.toDouble())
@@ -498,6 +515,7 @@ suspend fun mergeNodesAndEdges(
             existing +
                 mapOf(
                     "weight" to weight.toString(),
+                    "applied_source_ids" to applied,
                     "manual_contribution" to existing.hasManualContribution().toString(),
                     "truncate" to sourceLimits.truncation(full, visible),
                     "description" to description,
@@ -511,54 +529,60 @@ suspend fun mergeNodesAndEdges(
         val relContent = embeddingContent("$keywords\t$src\n$tgt\n$description")
 
         for (name in listOf(src, tgt)) {
-            val node = knowledgeGraphInst.getNode(name)
+            val node = stagedNodes[name] ?: knowledgeGraphInst.getNode(name)
             if (node == null) {
-                entityChunks.writeSources(name, full)
-                writeNode(
+                nodeTracking[name] = full
+                stageNode(
                     name,
                     mapOf(
                         "entity_id" to name,
                         "entity_type" to "UNKNOWN",
                         "description" to description,
-                        "source_id" to sourceId,
+                        "source_id" to sourceLimits.visible(full, relation = false).joinToString(Constants.GRAPH_FIELD_SEP),
                         "file_path" to filePath,
                         "created_at" to now,
-                        "truncate" to "",
+                        "truncate" to sourceLimits.truncation(full, sourceLimits.visible(full, relation = false)),
                     ),
                 )
             } else if (mergeExisting) {
-                val previousNodeSources = entityChunks.trackedSources(name, node["source_id"])
-                val combined = (previousNodeSources + visible).distinct()
-                if (combined != previousNodeSources) entityChunks.writeSources(name, combined)
+                val previousNodeSources = nodeTracking[name] ?: entityChunks.trackedSources(name, node["source_id"])
+                val combined = (previousNodeSources + full).distinct()
+                if (combined != previousNodeSources) nodeTracking[name] = combined
                 val nodeSourceId = sourceLimits.visible(combined, relation = false).joinToString(Constants.GRAPH_FIELD_SEP)
                 if (nodeSourceId != node["source_id"] ||
                     entitiesVdb.getById(entityVectorId(name))?.get("source_id") != nodeSourceId
                 ) {
-                    writeNode(name, node + ("source_id" to nodeSourceId))
+                    stageNode(name, node + ("source_id" to nodeSourceId))
                 }
             }
         }
 
-        val vectorId = relationshipsVdb.relationVectorId(src, tgt)
-        knowledgeGraphInst.upsertEdge(src, tgt, edgeData)
-        relationshipsVdb.upsert(
-            mapOf(
-                vectorId to
-                    mapOf(
-                        "content" to relContent,
-                        "src_id" to src,
-                        "tgt_id" to tgt,
-                        "keywords" to keywords,
-                        "description" to description,
-                        "weight" to weight,
-                        "created_at" to now.toLong(),
-                        "source_id" to sourceId,
-                        "file_path" to filePath,
-                    ),
-            ),
-        )
-        relationshipsVdb.deleteRelationVectors(src, tgt, keep = vectorId)
+        stagedWrites.add {
+            val vectorId = relationshipsVdb.relationVectorId(src, tgt)
+            knowledgeGraphInst.upsertEdge(src, tgt, edgeData)
+            relationshipsVdb.upsert(
+                mapOf(
+                    vectorId to
+                        mapOf(
+                            "content" to relContent,
+                            "src_id" to src,
+                            "tgt_id" to tgt,
+                            "keywords" to keywords,
+                            "description" to description,
+                            "weight" to weight,
+                            "created_at" to now.toLong(),
+                            "source_id" to sourceId,
+                            "file_path" to filePath,
+                        ),
+                ),
+            )
+            relationshipsVdb.deleteRelationVectors(src, tgt, keep = vectorId)
+        }
     }
+
+    entityChunks.writeSources(nodeTracking)
+    relationChunks.writeSources(edgeTracking)
+    stagedWrites.forEach { it() }
 }
 
 private const val DESCRIPTION_FRAGMENTS = "description_fragments"

@@ -240,7 +240,7 @@ class DocumentPurgeTest {
         }
 
     @Test
-    fun `FIFO projects the newest source while retaining the previous description and weight`() =
+    fun `FIFO accumulates on ingestion and rebuilds the capped surviving projection on purge`() =
         runBlocking {
             val model = mockk<ChatModel>()
             every { model.chat(any<ChatRequest>()) } returnsMany listOf(extraction("first"), extraction("second"), extraction("third"))
@@ -271,6 +271,61 @@ class DocumentPurgeTest {
             assertEquals(listOf(firstChunk, secondChunk), manager.relationChunks.getById("A#B")?.get("chunk_ids"))
             assertEquals("second", manager.graphStorage.getEdge("A", "B")?.get("description"))
             assertEquals("1.0", manager.graphStorage.getEdge("A", "B")?.get("weight"))
+        }
+
+    @Test
+    fun `zero source limits rebuild descriptions from a surviving contribution`() =
+        runBlocking {
+            val model = mockk<ChatModel>()
+            every { model.chat(any<ChatRequest>()) } returnsMany listOf(extraction("first"), extraction("second"))
+            val config =
+                mapOf(
+                    "llm_model_func" to model,
+                    "entity_extract_max_gleaning" to 0,
+                    "source_ids_limit_method" to "FIFO",
+                    "max_source_ids_per_entity" to 0,
+                    "max_source_ids_per_relation" to 0,
+                )
+            val manager = StorageManager(directory.root.path, TestEmbeddings.mockEmbeddingModel(), globalConfig = config)
+            manager.initialize()
+            val service = IngestionService(manager, config, { it.map(Char::code) }, { it.map(Int::toChar).joinToString("") })
+            service.insert("first")
+            service.insert("second")
+            assertEquals("success", service.deleteByDocId(computeMd5("first"))["status"])
+            val node = assertNotNull(manager.graphStorage.getNode("A"))
+            val edge = assertNotNull(manager.graphStorage.getEdge("A", "B"))
+            assertEquals("second", node["description"])
+            assertEquals("second", edge["description"])
+            assertEquals("", node["source_id"])
+            assertEquals("", edge["source_id"])
+        }
+
+    @Test
+    fun `relation-only purge removes endpoint placeholders once the final edge is gone`() =
+        runBlocking {
+            val model = mockk<ChatModel>()
+            every { model.chat(any<ChatRequest>()) } returns
+                ChatResponse
+                    .builder()
+                    .aiMessage(
+                        AiMessage(
+                            """
+                            {"entities":[],"relations":[{"source":"A","target":"B","keywords":"link","description":"evidence"}]}
+                            """.trimIndent(),
+                        ),
+                    ).build()
+            val config = mapOf("llm_model_func" to model, "entity_extract_max_gleaning" to 0, "max_source_ids_per_relation" to 1)
+            val manager = StorageManager(directory.root.path, TestEmbeddings.mockEmbeddingModel(), globalConfig = config)
+            manager.initialize()
+            val service = IngestionService(manager, config, { it.map(Char::code) }, { it.map(Int::toChar).joinToString("") })
+            service.insert("first")
+            service.insert("second")
+            assertEquals("success", service.deleteByDocId(computeMd5("first"))["status"])
+            assertEquals("true", manager.graphStorage.getNode("A")?.get("purge_placeholder"))
+            assertEquals("success", service.deleteByDocId(computeMd5("second"))["status"])
+            assertNull(manager.graphStorage.getNode("A"))
+            assertNull(manager.graphStorage.getNode("B"))
+            assertNull(manager.graphStorage.getEdge("A", "B"))
         }
 
     @Test

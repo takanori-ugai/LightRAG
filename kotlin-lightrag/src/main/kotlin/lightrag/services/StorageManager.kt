@@ -93,6 +93,7 @@ class StorageManager(
     val fullRelations: BaseKVStorage = fullRelationsStorageOverride ?: createKv("full_relations")
     internal val entityChunks: BaseKVStorage = createKv("entity_chunks")
     internal val relationChunks: BaseKVStorage = createKv("relation_chunks")
+    internal val graphMutations: BaseKVStorage = createKv("graph_mutations")
     internal val sourceLimits = GraphSourceLimits(globalConfig)
     val llmCache: BaseKVStorage? = cacheOverride ?: if (enableLlmCache) createKv("llm_response_cache") else null
 
@@ -251,6 +252,7 @@ class StorageManager(
             fullRelations,
             entityChunks,
             relationChunks,
+            graphMutations,
             chunkEntityRelationGraph,
             chunksVdb,
             entitiesVdb,
@@ -337,6 +339,7 @@ class StorageManager(
                 "full_relations" to fullRelations.drop(),
                 "entity_chunks" to entityChunks.drop(),
                 "relation_chunks" to relationChunks.drop(),
+                "graph_mutations" to graphMutations.drop(),
                 "graph" to chunkEntityRelationGraph.drop(),
                 "chunks_vdb" to chunksVdb.drop(),
                 "entities_vdb" to entitiesVdb.drop(),

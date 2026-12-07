@@ -29,9 +29,8 @@ class GraphSourceLimits(
 
     internal fun accepts(
         id: String,
-        previous: List<String>,
         visible: List<String>,
-    ): Boolean = fifo || id.isBlank() || id in previous || id in visible
+    ): Boolean = fifo || id.isBlank() || id in visible
 
     internal fun paths(paths: List<String>): String {
         val prefix = "...$filePathPlaceholder..."
@@ -70,8 +69,12 @@ internal suspend fun BaseKVStorage?.writeSources(
     key: String,
     ids: List<String>,
 ) {
-    if (this == null) return
-    upsert(mapOf(key to mapOf("chunk_ids" to ids, "count" to ids.size)))
+    writeSources(mapOf(key to ids))
+}
+
+internal suspend fun BaseKVStorage?.writeSources(rows: Map<String, List<String>>) {
+    if (this == null || rows.isEmpty()) return
+    upsert(rows.mapValues { (_, ids) -> mapOf("chunk_ids" to ids, "count" to ids.size) })
     // A failed graph write may leave extra attribution. Retry reuses the
     // document's extraction and reconciles it without dropping existing evidence.
     indexDoneCallback()
@@ -86,15 +89,26 @@ internal suspend fun BaseKVStorage.updateSources(
     key: String,
     old: String?,
     updated: String?,
+    journal: BaseKVStorage,
+    checkpoint: String,
     writeGraph: suspend () -> Unit,
 ) {
     val previous = trackedSources(key, old)
     val oldIds = old.realGraphSources().toSet()
     val newIds = updated.realGraphSources().toSet()
-    val additions = newIds - oldIds
-    val retired = oldIds - newIds
-    val enlarged = previous + additions.filterNot { it in previous }
-    if (enlarged != previous) writeSources(key, enlarged)
+    val pending = (journal.getById(checkpoint)?.get("retiring_chunk_ids") as? List<*>)?.filterIsInstance<String>().orEmpty()
+    val retired = (pending + (oldIds - newIds)).toSet() - newIds
+    val enlarged = (previous + newIds).distinct()
+    if (retired.isNotEmpty() || pending.isNotEmpty()) {
+        // The graph projection cannot recover a retirement after the graph commits.
+        journal.upsert(mapOf(checkpoint to mapOf("retiring_chunk_ids" to retired.toList())))
+        journal.indexDoneCallback()
+    }
+    if (enlarged != previous || retired.isNotEmpty() || newIds.isNotEmpty()) writeSources(key, enlarged)
     writeGraph()
-    if (retired.isNotEmpty()) writeSources(key, enlarged.filterNot { it in retired })
+    if (retired.isNotEmpty() || pending.isNotEmpty()) {
+        writeSources(key, enlarged.filterNot { it in retired })
+        journal.delete(listOf(checkpoint))
+        journal.indexDoneCallback()
+    }
 }
