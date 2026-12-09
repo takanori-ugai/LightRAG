@@ -77,7 +77,7 @@ dependencies {
     implementation("org.apache.commons:commons-csv:1.14.1")
 
     // MongoDB
-    implementation("org.mongodb:mongodb-driver-kotlin-coroutine:5.14.0")
+    implementation("org.mongodb:mongodb-driver-kotlin-coroutine:5.16.0")
     implementation("org.mongodb:bson-kotlinx:5.14.0")
     implementation("org.neo4j.driver:neo4j-java-driver:6.3.0")
 
